@@ -43,6 +43,24 @@ func TestRunUnknownTest(t *testing.T) {
 	}
 }
 
+// A test that skips itself was found, so it is reported as skipped, not as missing.
+func TestRunSkippedTest(t *testing.T) {
+	rs, err := Run(context.Background(), Options{
+		Pkg:   "./testdata/flaky",
+		Tests: []string{"TestSkip", "TestStable"},
+		Count: 3,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rs[0].Status() != "skipped" || rs[0].Skips != 3 || rs[0].Runs() != 0 {
+		t.Errorf("TestSkip: %+v, want skipped 3 times with no runs", rs[0])
+	}
+	if rs[1].Status() != "stable" || rs[1].Runs() != 3 {
+		t.Errorf("TestStable: %+v, want 3 stable runs", rs[1])
+	}
+}
+
 func TestRunPattern(t *testing.T) {
 	got := RunPattern([]string{"TestA", "TestB.x"})
 	want := `^(TestA|TestB\.x)$`
@@ -59,6 +77,8 @@ func TestStatus(t *testing.T) {
 		{Result{Passes: 5}, "stable"},
 		{Result{Passes: 4, Fails: 1}, "flaky"},
 		{Result{Fails: 5}, "failing"},
+		{Result{Skips: 5}, "skipped"},
+		{Result{Passes: 3, Skips: 2}, "stable"},
 	}
 	for _, c := range cases {
 		if got := c.r.Status(); got != c.want {
@@ -131,5 +151,24 @@ func TestRunDetectsRace(t *testing.T) {
 	}
 	if rs[0].Fails == 0 || !rs[0].Race || !strings.Contains(rs[0].Repro, " -race ") {
 		t.Errorf("with -race: %+v, want failures, a race and -race in the repro", rs[0])
+	}
+}
+
+// A skipping test gets one run, not its share of the budget, and does not
+// stop the tests after it.
+func TestRunBudgetSkippedTest(t *testing.T) {
+	results, err := RunBudget(context.Background(), []Target{
+		{Pkg: "./testdata/flaky", Test: "TestSkip"},
+		{Pkg: "./testdata/flaky", Test: "TestStable"},
+	}, Budget{Total: 4 * time.Second, MaxRuns: 100, Conditions: []Condition{{CPU: 1}, {CPU: 2}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	skip, stable := results[0], results[1]
+	if skip.Status() != "skipped" || skip.Skips != 1 {
+		t.Errorf("TestSkip: %+v, want skipped once", skip)
+	}
+	if stable.Status() != "stable" || stable.Runs() < 1 {
+		t.Errorf("TestStable: %+v, want stable runs", stable)
 	}
 }

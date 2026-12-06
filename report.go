@@ -32,15 +32,21 @@ func (m mdReport) String() string {
 		return b.String()
 	}
 
-	bad := 0
+	bad, skipped := 0, 0
 	for _, r := range m.Results {
 		if r.Fails > 0 {
 			bad++
 		}
+		if r.Status() == "skipped" {
+			skipped++
+		}
 	}
-	if bad == 0 {
+	switch {
+	case bad == 0 && skipped > 0:
+		fmt.Fprintf(&b, "### Flake check: %s, none failed (%d skipped)\n\n", plural(len(m.Results), "test"), skipped)
+	case bad == 0:
 		fmt.Fprintf(&b, "### Flake check: %s, all stable\n\n", plural(len(m.Results), "test"))
-	} else {
+	default:
 		fmt.Fprintf(&b, "### Flake check: %d of %s failed at least once\n\n", bad, plural(len(m.Results), "test"))
 	}
 

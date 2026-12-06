@@ -73,6 +73,7 @@ type Result struct {
 	Name         string
 	Passes       int
 	Fails        int
+	Skips        int      // runs where the test skipped itself; not counted in Runs
 	Tallies      []Tally  // runs per condition, in the order first run
 	Race         bool     // the race detector reported a data race in this test
 	FirstFailure []string // the test's own output from its first failed run
@@ -82,9 +83,12 @@ type Result struct {
 // Runs is the number of runs that finished.
 func (r Result) Runs() int { return r.Passes + r.Fails }
 
-// Status is "stable" (never failed), "flaky" (failed sometimes) or "failing" (failed every run).
+// Status is "stable" (never failed), "flaky" (failed sometimes), "failing"
+// (failed every run) or "skipped" (skipped itself every run, so it was not checked).
 func (r Result) Status() string {
 	switch {
+	case r.Runs() == 0 && r.Skips > 0:
+		return "skipped"
 	case r.Fails == 0:
 		return "stable"
 	case r.Passes == 0:
@@ -116,6 +120,7 @@ func (r Result) MaxFailRate() float64 {
 func (r *Result) add(o Result) {
 	r.Passes += o.Passes
 	r.Fails += o.Fails
+	r.Skips += o.Skips
 	r.Race = r.Race || o.Race
 	if r.FirstFailure == nil && o.FirstFailure != nil {
 		r.FirstFailure, r.Repro = o.FirstFailure, o.Repro
@@ -215,6 +220,8 @@ func Run(ctx context.Context, opts Options) ([]Result, error) {
 			}
 		case ev.Action == "pass" && ev.Test == name:
 			r.Passes++
+		case ev.Action == "skip" && ev.Test == name:
+			r.Skips++
 		case ev.Action == "fail" && ev.Test == name:
 			r.Fails++
 			if r.FirstFailure == nil {
@@ -236,7 +243,7 @@ func Run(ctx context.Context, opts Options) ([]Result, error) {
 	var missing []string
 	for _, name := range opts.Tests {
 		r := byName[name]
-		if r.Runs() == 0 {
+		if r.Runs() == 0 && r.Skips == 0 {
 			missing = append(missing, name)
 		}
 		r.Tallies = []Tally{{Condition: opts.Condition, Passes: r.Passes, Fails: r.Fails}}
@@ -428,6 +435,8 @@ func runFor(ctx context.Context, t Target, share time.Duration, b Budget) (Resul
 		total.add(rs[0])
 
 		switch {
+		case total.Status() == "skipped":
+			return total, nil // it skips itself here, e.g. needs an env var; rerunning shows nothing
 		case total.Fails >= stopAfterFails && total.Passes == 0:
 			return total, nil
 		case total.Status() == "flaky" && allAt(runs, min(minRunsPerCondition, capPer)):
