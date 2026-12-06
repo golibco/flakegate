@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -41,69 +42,108 @@ deleted file mode 100644
 	}
 }
 
-const before = `package pkg
+// files is the module on main. TestFindInRepo then changes the lines marked
+// CHANGE and checks which tests are picked.
+var files = map[string]string{
+	"go.mod": "module example.com/demo\n\ngo 1.26\n",
+
+	"store/store.go": `package store
+
+func Save(v int) int { return v } // CHANGE
+`,
+
+	"shop/shop.go": `package shop
+
+import "example.com/demo/store"
+
+type Order struct{ Items []int }
+
+func (o *Order) Total() int {
+	t := 0 // CHANGE
+	for _, i := range o.Items {
+		t += i
+	}
+	return t
+}
+
+func (o *Order) Count() int { return len(o.Items) }
+
+func Checkout(o *Order) int { return o.Total() }
+
+func Persist(v int) int { return store.Save(v) }
+
+type Pricer interface{ Price() int }
+
+type Fixed struct{}
+
+func (Fixed) Price() int { return 5 } // CHANGE
+
+func Charge(p Pricer) int { return p.Price() }
+`,
+
+	// External test package: uses shop only through its exported API.
+	"shop/shop_test.go": `package shop_test
+
+import (
+	"testing"
+
+	"example.com/demo/shop"
+)
+
+func TestCheckout(t *testing.T) { shop.Checkout(&shop.Order{}) }
+
+func TestTotal(t *testing.T) { (&shop.Order{}).Total() }
+
+func TestCount(t *testing.T) { (&shop.Order{}).Count() }
+
+func TestCharge(t *testing.T) { shop.Charge(shop.Fixed{}) }
+
+func TestPersist(t *testing.T) { shop.Persist(1) }
+
+func TestUnrelated(t *testing.T) {}
+`,
+
+	// Internal test file: helpers and tables.
+	"shop/helpers_test.go": `package shop
 
 import "testing"
 
-var cases = []int{1, 2}
+var cases = []int{1, 2} // CHANGE
 
-func newThing() int { return 1 }
+func newOrder() *Order { return &Order{Items: []int{1}} } // CHANGE
 
-func wrapper() int { return newThing() }
+func wrapper() *Order { return newOrder() }
 
-func TestUnchanged(t *testing.T) {}
-
-func TestEdited(t *testing.T) {
-	_ = 1
-}
-
-func TestUsesHelper(t *testing.T) { _ = newThing() }
-
-func TestChain(t *testing.T) { _ = wrapper() }
+func TestHelperChain(t *testing.T) { _ = wrapper() }
 
 func TestTable(t *testing.T) {
 	for range cases {
 	}
 }
 
-func TestSubtestHelper(t *testing.T) { t.Run("x", checkSub) }
+func TestEdited(t *testing.T) {
+	_ = 1 // CHANGE
+}
 
-func checkSub(t *testing.T) {}
+func Testify(t *testing.T) { _ = newOrder() }
+`,
 
-func Testify(t *testing.T) { _ = newThing() }
-`
+	"shop/tagged_test.go": `//go:build never
 
-const after = `package pkg
+package shop
 
 import "testing"
 
-var cases = []int{1, 2, 3}
+func TestTagged(t *testing.T) { _ = 1 } // CHANGE
+`,
 
-func newThing() int { return 2 }
+	"shop/testdata/fix/f_test.go": `package fix
 
-func wrapper() int { return newThing() }
+import "testing"
 
-func TestUnchanged(t *testing.T) {}
-
-func TestEdited(t *testing.T) {
-	_ = 2
+func TestFixture(t *testing.T) { _ = 1 } // CHANGE
+`,
 }
-
-func TestUsesHelper(t *testing.T) { _ = newThing() }
-
-func TestChain(t *testing.T) { _ = wrapper() }
-
-func TestTable(t *testing.T) {
-	for range cases {
-	}
-}
-
-func TestSubtestHelper(t *testing.T) { t.Run("x", checkSub) }
-
-func checkSub(t *testing.T) { t.Log("changed") }
-
-func Testify(t *testing.T) { _ = newThing() }
-`
 
 func TestFindInRepo(t *testing.T) {
 	if _, err := exec.LookPath("git"); err != nil {
@@ -137,32 +177,50 @@ func TestFindInRepo(t *testing.T) {
 	}
 
 	run("init", "-q", "-b", "main")
-	write("pkg/a_test.go", before)
-	write("pkg/tagged_test.go", "//go:build never\n\npackage pkg\n\nimport \"testing\"\n\nfunc TestTagged(t *testing.T) {}\n")
-	write("pkg/testdata/fix/f_test.go", "package fix\n\nimport \"testing\"\n\nfunc TestFixture(t *testing.T) {}\n")
+	for path, content := range files {
+		write(path, content)
+	}
 	run("add", ".")
 	run("commit", "-q", "-m", "base")
 	run("switch", "-q", "-c", "feature")
 
-	write("pkg/a_test.go", after) // committed change
-	run("commit", "-q", "-am", "edit")
-	write("pkg/tagged_test.go", "//go:build never\n\npackage pkg\n\nimport \"testing\"\n\nfunc TestTagged(t *testing.T) { t.Log() }\n") // uncommitted, but never built
-	write("pkg/testdata/fix/f_test.go", "package fix\n\nimport \"testing\"\n\nfunc TestFixture(t *testing.T) { t.Log() }\n")            // ignored dir
-	write("other/new_test.go", "package other\n\nimport \"testing\"\n\nfunc TestNew(t *testing.T) {}\n")                                // untracked
+	// Edit every CHANGE line: half committed, half left uncommitted.
+	i := 0
+	for path, content := range files {
+		if !strings.Contains(content, "// CHANGE") {
+			continue
+		}
+		write(path, strings.ReplaceAll(content, "// CHANGE", "// CHANGED"))
+		if i%2 == 0 {
+			run("commit", "-q", "-am", "edit "+path)
+		}
+		i++
+	}
+	write("other/new_test.go", "package other\n\nimport \"testing\"\n\nfunc TestNew(t *testing.T) {}\n") // untracked
 
-	_, got, err := Find(context.Background(), repo, "main")
+	got, err := Find(context.Background(), repo, "main")
 	if err != nil {
 		t.Fatal(err)
 	}
 	want := []Test{
 		{Pkg: "./other", Name: "TestNew", Reason: "changed"},
-		{Pkg: "./pkg", Name: "TestEdited", Reason: "changed"},
-		{Pkg: "./pkg", Name: "TestUsesHelper", Reason: "uses changed newThing"},
-		{Pkg: "./pkg", Name: "TestChain", Reason: "uses changed newThing"},
-		{Pkg: "./pkg", Name: "TestTable", Reason: "uses changed cases"},
-		{Pkg: "./pkg", Name: "TestSubtestHelper", Reason: "uses changed checkSub"},
+		{Pkg: "./shop", Name: "TestHelperChain", Reason: "uses changed shop.newOrder"},
+		{Pkg: "./shop", Name: "TestTable", Reason: "uses changed shop.cases"},
+		{Pkg: "./shop", Name: "TestEdited", Reason: "changed"},
+		{Pkg: "./shop", Name: "TestCheckout", Reason: "uses changed shop.Order.Total"},
+		{Pkg: "./shop", Name: "TestTotal", Reason: "uses changed shop.Order.Total"},
+		{Pkg: "./shop", Name: "TestCharge", Reason: "uses changed shop.Fixed.Price"},
+		{Pkg: "./shop", Name: "TestPersist", Reason: "uses changed store.Save"},
 	}
 	if !reflect.DeepEqual(got, want) {
-		t.Errorf("Find =\n%v\nwant\n%v", got, want)
+		t.Errorf("Find =\n%v\nwant\n%v", strings.ReplaceAll(join(got), "} {", "}\n{"), strings.ReplaceAll(join(want), "} {", "}\n{"))
 	}
+}
+
+func join(ts []Test) string {
+	var b strings.Builder
+	for _, t := range ts {
+		b.WriteString("{" + t.Pkg + " " + t.Name + " " + t.Reason + "} ")
+	}
+	return b.String()
 }

@@ -59,13 +59,13 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if len(names) > 0 {
 		jobs = []job{{pkg: *pkg, tests: names}}
 	} else {
-		root, found, err := changes.Find(ctx, ".", *base)
+		found, err := changes.Find(ctx, ".", *base)
 		if err != nil {
 			fmt.Fprintln(stderr, "flakegate:", err)
 			return 2
 		}
 		if len(found) == 0 {
-			fmt.Fprintf(stdout, "no changed tests since %s\n", *base)
+			fmt.Fprintf(stdout, "no affected tests since %s\n", *base)
 			return 0
 		}
 		noun := "tests"
@@ -81,7 +81,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 			if !ok {
 				i = len(jobs)
 				index[t.Pkg] = i
-				jobs = append(jobs, job{dir: root, pkg: t.Pkg})
+				jobs = append(jobs, job{pkg: t.Pkg})
 			}
 			jobs[i].tests = append(jobs[i].tests, t.Name)
 		}

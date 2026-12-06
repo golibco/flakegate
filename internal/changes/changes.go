@@ -1,9 +1,10 @@
 // Package changes finds the Go tests affected by a branch's changes.
 //
-// It does not read the diff as text. It parses the changed _test.go files and
-// picks every test whose body changed, plus every test that uses (directly or
-// through other helpers) a changed helper function, test table or fixture
-// variable in the same package.
+// It does not read the diff as text. It type-checks the module and builds a
+// graph of which declarations use which: functions, methods, variables,
+// constants and types, in test and non-test files, across packages. A change
+// to any declaration marks every test that reaches it, directly or through
+// other code, including calls through an interface the changed type implements.
 package changes
 
 import (
@@ -11,11 +12,9 @@ import (
 	"context"
 	"fmt"
 	"go/ast"
-	"go/build"
-	"go/parser"
 	"go/token"
+	"go/types"
 	"math"
-	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
@@ -24,81 +23,346 @@ import (
 	"strings"
 	"unicode"
 	"unicode/utf8"
+
+	"golang.org/x/tools/go/packages"
 )
 
 // Test is one test picked for rerunning.
 type Test struct {
-	Pkg    string // package path relative to the repo root, e.g. "./pkg/orders"
+	Pkg    string // package path relative to the directory given to Find, e.g. "./orders"
 	Name   string // e.g. "TestFoo"
-	Reason string // "changed", or "uses changed <name>"
+	Reason string // "changed", or "uses changed <pkg.Name>"
 }
 
 // lineRange is an inclusive range of line numbers in the new version of a file.
 type lineRange struct{ start, end int }
 
-// Find returns the repo root and the tests affected by changes since the merge
-// base of base and HEAD, including uncommitted and untracked test files.
-// dir is any directory inside the repo.
-func Find(ctx context.Context, dir, base string) (root string, tests []Test, err error) {
-	root, err = git(ctx, dir, "rev-parse", "--show-toplevel")
+// Find returns the tests affected by changes since the merge base of base and
+// HEAD, including uncommitted edits and untracked .go files. dir must be inside
+// a Go module; the module's packages under dir are analyzed, and Test.Pkg is
+// relative to dir.
+func Find(ctx context.Context, dir, base string) ([]Test, error) {
+	dir, err := filepath.Abs(dir)
 	if err != nil {
-		return "", nil, err
+		return nil, err
+	}
+	// Resolve symlinks so paths from git and from go list agree (e.g. /var vs /private/var on macOS).
+	if dir, err = filepath.EvalSymlinks(dir); err != nil {
+		return nil, err
+	}
+	root, err := git(ctx, dir, "rev-parse", "--show-toplevel")
+	if err != nil {
+		return nil, err
 	}
 	mergeBase, err := git(ctx, root, "merge-base", base, "HEAD")
 	if err != nil {
-		return "", nil, err
+		return nil, err
 	}
 	diff, err := git(ctx, root, "-c", "core.quotePath=false", "diff", "-U0",
-		"--no-color", "--no-ext-diff", "--find-renames", mergeBase, "--", "*_test.go")
+		"--no-color", "--no-ext-diff", "--find-renames", mergeBase, "--", "*.go")
 	if err != nil {
-		return "", nil, err
+		return nil, err
 	}
-	changed := parseDiff(diff)
-
 	untracked, err := git(ctx, root, "-c", "core.quotePath=false", "ls-files",
-		"--others", "--exclude-standard", "--", "*_test.go")
+		"--others", "--exclude-standard", "--", "*.go")
 	if err != nil {
-		return "", nil, err
+		return nil, err
+	}
+
+	changed := map[string][]lineRange{} // absolute path -> ranges
+	for file, ranges := range parseDiff(diff) {
+		changed[filepath.Join(root, filepath.FromSlash(file))] = ranges
 	}
 	for _, f := range strings.Split(untracked, "\n") {
 		if f != "" {
-			changed[f] = []lineRange{{1, math.MaxInt}}
+			changed[filepath.Join(root, filepath.FromSlash(f))] = []lineRange{{1, math.MaxInt}}
 		}
 	}
+	if len(changed) == 0 {
+		return nil, nil
+	}
 
-	// Group changed files by directory; skip directories the go tool ignores.
-	byDir := map[string]map[string][]lineRange{}
-	for file, ranges := range changed {
-		d := filepath.Dir(filepath.FromSlash(file))
-		if ignoredDir(d) {
+	cfg := &packages.Config{
+		Context: ctx,
+		Dir:     dir,
+		Fset:    token.NewFileSet(),
+		Tests:   true,
+		Mode: packages.NeedName | packages.NeedFiles | packages.NeedImports |
+			packages.NeedSyntax | packages.NeedTypes | packages.NeedTypesInfo,
+	}
+	pkgs, err := packages.Load(cfg, "./...")
+	if err != nil {
+		return nil, fmt.Errorf("loading packages: %w", err)
+	}
+	g := buildGraph(cfg.Fset, pkgs)
+
+	var tests []Test
+	for _, a := range g.affectedTests(changed) {
+		rel, err := filepath.Rel(dir, a.test.dir)
+		if err != nil || strings.HasPrefix(rel, "..") {
 			continue
 		}
-		if byDir[d] == nil {
-			byDir[d] = map[string][]lineRange{}
-		}
-		byDir[d][filepath.Base(file)] = ranges
-	}
-	dirs := make([]string, 0, len(byDir))
-	for d := range byDir {
-		dirs = append(dirs, d)
-	}
-	sort.Strings(dirs)
-
-	for _, d := range dirs {
-		found, err := testsInDir(filepath.Join(root, d), byDir[d])
-		if err != nil {
-			return "", nil, err
-		}
 		pkg := "."
-		if d != "." {
-			pkg = "./" + filepath.ToSlash(d)
+		if rel != "." {
+			pkg = "./" + filepath.ToSlash(rel)
 		}
-		for _, t := range found {
-			t.Pkg = pkg
-			tests = append(tests, t)
+		reason := "changed"
+		if a.cause != a.test {
+			reason = "uses changed " + a.cause.name
+		}
+		tests = append(tests, Test{Pkg: pkg, Name: a.test.ident, Reason: reason})
+	}
+	return tests, nil
+}
+
+// node is one top-level declaration: a function, method, or one var, const or type spec.
+type node struct {
+	key        string // file:offset, shared by every package variant that parses the file
+	name       string // display name, e.g. "orders.Order.Total"
+	ident      string // bare name, e.g. "Total"
+	file       string
+	dir        string
+	start, end int // lines
+	startOff   int
+	endOff     int
+	isTest     bool
+	uses       map[*node]bool
+}
+
+type graph struct {
+	fset  *token.FileSet
+	nodes map[string]*node
+	spans map[string][]*node // file -> nodes sorted by startOff
+}
+
+// buildGraph records every top-level declaration in pkgs and the declarations each one uses.
+func buildGraph(fset *token.FileSet, pkgs []*packages.Package) *graph {
+	g := &graph{fset: fset, nodes: map[string]*node{}, spans: map[string][]*node{}}
+
+	// Pass 1: nodes. With Tests: true a package is loaded up to three times
+	// (p, p [p.test], p_test); nodes are keyed by position so the copies merge.
+	type pending struct {
+		n    *node
+		body ast.Node
+		info *types.Info
+	}
+	var work []pending
+	for _, p := range pkgs {
+		if p.TypesInfo == nil {
+			continue
+		}
+		for _, f := range p.Syntax {
+			for _, d := range f.Decls {
+				switch d := d.(type) {
+				case *ast.FuncDecl:
+					name, ident := p.Name+"."+d.Name.Name, d.Name.Name
+					if d.Recv != nil && len(d.Recv.List) > 0 {
+						name = p.Name + "." + recvTypeName(d.Recv.List[0].Type) + "." + d.Name.Name
+					}
+					n := g.add(d, name, ident)
+					n.isTest = strings.HasSuffix(n.file, "_test.go") && isTestFunc(d)
+					// Skip the receiver: using a type's fields, not merely having it
+					// as receiver, is what ties a method to a change in the type.
+					var body ast.Node = d.Type
+					work = append(work, pending{n, body, p.TypesInfo})
+					if d.Body != nil {
+						work = append(work, pending{n, d.Body, p.TypesInfo})
+					}
+				case *ast.GenDecl:
+					if d.Tok == token.IMPORT {
+						continue
+					}
+					for _, spec := range d.Specs {
+						switch s := spec.(type) {
+						case *ast.ValueSpec:
+							names := make([]string, len(s.Names))
+							for i, id := range s.Names {
+								names[i] = id.Name
+							}
+							n := g.add(s, p.Name+"."+strings.Join(names, ", "), names[0])
+							work = append(work, pending{n, s, p.TypesInfo})
+						case *ast.TypeSpec:
+							n := g.add(s, p.Name+"."+s.Name.Name, s.Name.Name)
+							work = append(work, pending{n, s, p.TypesInfo})
+						}
+					}
+				}
+			}
 		}
 	}
-	return root, tests, nil
+	for _, list := range g.spans {
+		sort.Slice(list, func(i, j int) bool { return list[i].startOff < list[j].startOff })
+	}
+
+	// Pass 2: edges from every identifier to the declaration of what it refers to.
+	for _, w := range work {
+		ast.Inspect(w.body, func(x ast.Node) bool {
+			id, ok := x.(*ast.Ident)
+			if !ok {
+				return true
+			}
+			if obj := w.info.Uses[id]; obj != nil {
+				if t := g.at(obj.Pos()); t != nil && t != w.n {
+					w.n.uses[t] = true
+				}
+			}
+			return true
+		})
+	}
+
+	// Pass 3: a call through an interface method resolves to the interface's
+	// declaration. Link each interface to the matching methods of every module
+	// type that implements it, so changing a concrete method reaches those callers.
+	var ifaces, concrete []*types.TypeName
+	seen := map[types.Object]bool{}
+	for _, p := range pkgs {
+		if p.TypesInfo == nil {
+			continue
+		}
+		for _, obj := range p.TypesInfo.Defs {
+			tn, ok := obj.(*types.TypeName)
+			if !ok || seen[tn] || g.at(tn.Pos()) == nil || tn.Parent() != tn.Pkg().Scope() {
+				continue
+			}
+			seen[tn] = true
+			if it, ok := tn.Type().Underlying().(*types.Interface); ok {
+				if it.NumMethods() > 0 {
+					ifaces = append(ifaces, tn)
+				}
+			} else if _, ok := tn.Type().(*types.Named); ok {
+				concrete = append(concrete, tn)
+			}
+		}
+	}
+	for _, i := range ifaces {
+		it := i.Type().Underlying().(*types.Interface)
+		in := g.at(i.Pos())
+		for _, c := range concrete {
+			ptr := types.NewPointer(c.Type())
+			if !types.Implements(c.Type(), it) && !types.Implements(ptr, it) {
+				continue
+			}
+			for k := 0; k < it.NumMethods(); k++ {
+				m := it.Method(k)
+				obj, _, _ := types.LookupFieldOrMethod(ptr, true, m.Pkg(), m.Name())
+				if obj == nil {
+					continue
+				}
+				if t := g.at(obj.Pos()); t != nil && t != in {
+					in.uses[t] = true
+				}
+			}
+		}
+	}
+	return g
+}
+
+func (g *graph) add(decl ast.Node, name, ident string) *node {
+	start, end := g.fset.Position(decl.Pos()), g.fset.Position(decl.End())
+	key := fmt.Sprintf("%s:%d", start.Filename, start.Offset)
+	if n, ok := g.nodes[key]; ok {
+		return n
+	}
+	n := &node{
+		key: key, name: name, ident: ident,
+		file: start.Filename, dir: filepath.Dir(start.Filename),
+		start: start.Line, end: end.Line,
+		startOff: start.Offset, endOff: end.Offset,
+		uses: map[*node]bool{},
+	}
+	g.nodes[key] = n
+	g.spans[n.file] = append(g.spans[n.file], n)
+	return n
+}
+
+// at returns the declaration whose source contains pos, or nil (e.g. for the standard library).
+func (g *graph) at(pos token.Pos) *node {
+	if !pos.IsValid() {
+		return nil
+	}
+	p := g.fset.Position(pos)
+	list := g.spans[p.Filename]
+	i := sort.Search(len(list), func(i int) bool { return list[i].startOff > p.Offset }) - 1
+	if i >= 0 && p.Offset < list[i].endOff {
+		return list[i]
+	}
+	return nil
+}
+
+type affected struct{ test, cause *node }
+
+// affectedTests walks back from the changed declarations to every test that uses
+// them, and returns those tests in file and line order with the change each reaches.
+func (g *graph) affectedTests(changed map[string][]lineRange) []affected {
+	users := map[*node][]*node{}
+	for _, n := range g.nodes {
+		for t := range n.uses {
+			users[t] = append(users[t], n)
+		}
+	}
+	for _, list := range users {
+		sortNodes(list)
+	}
+
+	var queue []*node
+	cause := map[*node]*node{}
+	for file, ranges := range changed {
+		for _, n := range g.spans[file] {
+			for _, r := range ranges {
+				if r.start <= n.end && n.start <= r.end {
+					cause[n] = n
+					queue = append(queue, n)
+					break
+				}
+			}
+		}
+	}
+	sortNodes(queue)
+	for len(queue) > 0 {
+		n := queue[0]
+		queue = queue[1:]
+		for _, u := range users[n] {
+			if _, ok := cause[u]; !ok {
+				cause[u] = cause[n]
+				queue = append(queue, u)
+			}
+		}
+	}
+
+	var out []affected
+	for n, c := range cause {
+		if n.isTest {
+			out = append(out, affected{n, c})
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return less(out[i].test, out[j].test) })
+	return out
+}
+
+func sortNodes(list []*node) { sort.Slice(list, func(i, j int) bool { return less(list[i], list[j]) }) }
+
+func less(a, b *node) bool {
+	if a.dir != b.dir {
+		return a.dir < b.dir
+	}
+	if a.file != b.file {
+		return a.file < b.file
+	}
+	return a.startOff < b.startOff
+}
+
+func recvTypeName(e ast.Expr) string {
+	switch t := e.(type) {
+	case *ast.StarExpr:
+		return recvTypeName(t.X)
+	case *ast.IndexExpr: // generic receiver T[K]
+		return recvTypeName(t.X)
+	case *ast.IndexListExpr: // T[K, V]
+		return recvTypeName(t.X)
+	case *ast.Ident:
+		return t.Name
+	}
+	return "?"
 }
 
 var hunkRE = regexp.MustCompile(`^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@`)
@@ -142,136 +406,6 @@ func parseDiff(diff string) map[string][]lineRange {
 	return out
 }
 
-// decl is a top-level function, variable, constant or type in a test file.
-type decl struct {
-	name       string
-	file       string
-	start, end int
-	isTest     bool
-	refs       []string // identifiers used inside it
-}
-
-// testsInDir parses every _test.go file in dir that would be built, and returns
-// the tests affected by the changed lines, in source order.
-func testsInDir(dir string, changed map[string][]lineRange) ([]Test, error) {
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return nil, err
-	}
-	fset := token.NewFileSet()
-	var decls []decl
-	for _, e := range entries {
-		name := e.Name()
-		if e.IsDir() || !strings.HasSuffix(name, "_test.go") {
-			continue
-		}
-		if ok, err := build.Default.MatchFile(dir, name); err != nil || !ok {
-			continue // excluded by build constraints, so go test would not run it
-		}
-		f, err := parser.ParseFile(fset, filepath.Join(dir, name), nil, parser.SkipObjectResolution)
-		if err != nil {
-			return nil, err
-		}
-		decls = append(decls, declsIn(fset, name, f)...)
-	}
-
-	// cause maps each affected name to the changed declaration it traces back to.
-	cause := map[string]string{}
-	for _, d := range decls {
-		if overlaps(d, changed[d.file]) {
-			cause[d.name] = d.name
-		}
-	}
-	// Spread to everything that uses an affected name, until nothing new is added.
-	for grew := true; grew; {
-		grew = false
-		for _, d := range decls {
-			if _, done := cause[d.name]; done {
-				continue
-			}
-			for _, r := range d.refs {
-				if c, ok := cause[r]; ok && r != d.name {
-					cause[d.name] = c
-					grew = true
-					break
-				}
-			}
-		}
-	}
-
-	var tests []Test
-	seen := map[string]bool{}
-	for _, d := range decls {
-		c, ok := cause[d.name]
-		if !d.isTest || !ok || seen[d.name] {
-			continue
-		}
-		seen[d.name] = true
-		reason := "changed"
-		if c != d.name {
-			reason = "uses changed " + c
-		}
-		tests = append(tests, Test{Name: d.name, Reason: reason})
-	}
-	return tests, nil
-}
-
-func declsIn(fset *token.FileSet, file string, f *ast.File) []decl {
-	var out []decl
-	add := func(name string, node ast.Node, isTest bool) {
-		out = append(out, decl{
-			name:   name,
-			file:   file,
-			start:  fset.Position(node.Pos()).Line,
-			end:    fset.Position(node.End()).Line,
-			isTest: isTest,
-			refs:   identsIn(node),
-		})
-	}
-	for _, d := range f.Decls {
-		switch d := d.(type) {
-		case *ast.FuncDecl:
-			if d.Recv != nil {
-				continue // methods are not tracked yet
-			}
-			add(d.Name.Name, d, isTestFunc(d))
-		case *ast.GenDecl:
-			if d.Tok == token.IMPORT {
-				continue
-			}
-			for _, spec := range d.Specs {
-				switch s := spec.(type) {
-				case *ast.ValueSpec:
-					for _, n := range s.Names {
-						add(n.Name, s, false)
-					}
-				case *ast.TypeSpec:
-					add(s.Name.Name, s, false)
-				}
-			}
-		}
-	}
-	return out
-}
-
-// identsIn lists the distinct identifiers used in node, sorted. Shadowed local
-// names may match a top-level name; that only makes the pick more cautious.
-func identsIn(node ast.Node) []string {
-	set := map[string]bool{}
-	ast.Inspect(node, func(n ast.Node) bool {
-		if id, ok := n.(*ast.Ident); ok {
-			set[id.Name] = true
-		}
-		return true
-	})
-	out := make([]string, 0, len(set))
-	for n := range set {
-		out = append(out, n)
-	}
-	sort.Strings(out)
-	return out
-}
-
 // isTestFunc reports whether f is a test go test would run: func TestXxx(t *testing.T).
 func isTestFunc(f *ast.FuncDecl) bool {
 	name := f.Name.Name
@@ -288,25 +422,6 @@ func isTestFunc(f *ast.FuncDecl) bool {
 		}
 	}
 	return true
-}
-
-func overlaps(d decl, ranges []lineRange) bool {
-	for _, r := range ranges {
-		if r.start <= d.end && d.start <= r.end {
-			return true
-		}
-	}
-	return false
-}
-
-// ignoredDir reports whether the go tool skips dir: testdata, or a name starting with "." or "_".
-func ignoredDir(dir string) bool {
-	for _, part := range strings.Split(filepath.ToSlash(dir), "/") {
-		if part == "testdata" || (part != "." && (strings.HasPrefix(part, ".") || strings.HasPrefix(part, "_"))) {
-			return true
-		}
-	}
-	return false
 }
 
 func git(ctx context.Context, dir string, args ...string) (string, error) {
