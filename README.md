@@ -94,7 +94,7 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-      - uses: golibco/flakegate@v0.1.1
+      - uses: golibco/flakegate@v0.2.0
 ```
 
 flakegate then comments on each pull request with the results and fails the
