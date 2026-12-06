@@ -17,6 +17,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"runtime"
 	"strings"
 	"text/tabwriter"
 	"time"
@@ -41,6 +42,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	budget := fs.Duration("budget", time.Minute, "total time to spend rerunning tests")
 	maxRuns := fs.Int("max-runs", 1000, "most runs per test within the budget")
 	count := fs.Int("count", 0, "run each test exactly this many times instead of using -budget")
+	race := fs.Bool("race", false, "also run under the race detector (slower; needs cgo)")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -85,9 +87,11 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	var results []runner.Result
 	var err error
 	if *count > 0 {
-		results, err = runCount(ctx, targets, *count)
+		results, err = runCount(ctx, targets, *count, runner.Condition{Race: *race})
 	} else {
-		results, err = runner.RunBudget(ctx, targets, *budget, *maxRuns)
+		results, err = runner.RunBudget(ctx, targets, runner.Budget{
+			Total: *budget, MaxRuns: *maxRuns, Conditions: conditions(*race),
+		})
 	}
 	if err != nil {
 		fmt.Fprintln(stderr, "flakegate:", err)
@@ -103,12 +107,56 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		}
 	}
 	tw.Flush()
+	for _, r := range results {
+		if r.Fails > 0 {
+			printDetails(stdout, r)
+		}
+	}
 	fmt.Fprintf(stdout, "\n%s in %s\n", plural(len(results), "test"), time.Since(start).Round(100*time.Millisecond))
 	return code
 }
 
+// conditions are the settings budget runs rotate through: one CPU, which
+// serializes goroutines, and all CPUs, which runs them in parallel; optionally
+// all CPUs under the race detector.
+func conditions(race bool) []runner.Condition {
+	n := runtime.NumCPU()
+	cs := []runner.Condition{{CPU: 1}}
+	if n > 1 {
+		cs = append(cs, runner.Condition{CPU: n})
+	}
+	if race {
+		cs = append(cs, runner.Condition{CPU: n, Race: true})
+	}
+	return cs
+}
+
+// printDetails explains a failing test: where it fails, what it printed, and how to replay it.
+func printDetails(w io.Writer, r runner.Result) {
+	fmt.Fprintf(w, "\n%s %s\n", r.Name, r.Status())
+	if r.Race {
+		fmt.Fprintln(w, "  data race detected")
+	}
+	if len(r.Tallies) > 1 {
+		parts := make([]string, len(r.Tallies))
+		for i, t := range r.Tallies {
+			parts[i] = fmt.Sprintf("%s %d/%d failed", t.Condition, t.Fails, t.Passes+t.Fails)
+		}
+		fmt.Fprintf(w, "  by condition: %s\n", strings.Join(parts, ", "))
+	}
+	if len(r.FirstFailure) > 0 {
+		fmt.Fprintln(w, "  first failure:")
+		for _, l := range r.FirstFailure {
+			fmt.Fprintf(w, "    %s\n", strings.TrimSpace(l))
+		}
+	}
+	if r.Repro != "" {
+		fmt.Fprintf(w, "  reproduce: %s\n", r.Repro)
+	}
+}
+
 // runCount runs each package's targets in one go test call, count times each.
-func runCount(ctx context.Context, targets []runner.Target, count int) ([]runner.Result, error) {
+func runCount(ctx context.Context, targets []runner.Target, count int, cond runner.Condition) ([]runner.Result, error) {
 	var order []string
 	byPkg := map[string][]string{}
 	for _, t := range targets {
@@ -119,7 +167,7 @@ func runCount(ctx context.Context, targets []runner.Target, count int) ([]runner
 	}
 	var results []runner.Result
 	for _, p := range order {
-		rs, err := runner.Run(ctx, runner.Options{Pkg: p, Tests: byPkg[p], Count: count})
+		rs, err := runner.Run(ctx, runner.Options{Pkg: p, Tests: byPkg[p], Count: count, Condition: cond})
 		if err != nil {
 			return nil, err
 		}
@@ -130,6 +178,10 @@ func runCount(ctx context.Context, targets []runner.Target, count int) ([]runner
 
 // verdict says what the runs show about how often the test fails.
 func verdict(r runner.Result) string {
+	if r.Race {
+		// The race detector reports each race once per process, so a rate would understate it.
+		return "data race found by -race"
+	}
 	switch r.Status() {
 	case "stable":
 		return "fails <" + percent(r.MaxFailRate()) + " of runs (95% confidence)"
