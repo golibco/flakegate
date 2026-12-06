@@ -1,0 +1,60 @@
+package main
+
+import (
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/golibco/flakegate/internal/runner"
+)
+
+func TestMarkdownReport(t *testing.T) {
+	m := mdReport{
+		Base:   "origin/main",
+		Budget: 2 * time.Minute,
+		Reasons: map[string]string{
+			"./orders TestStable":   "changed",
+			"./orders TestCheckout": "uses changed worker.Timeout",
+		},
+		Results: []runner.Result{
+			{Pkg: "./orders", Name: "TestStable", Passes: 200},
+			{
+				Pkg: "./orders", Name: "TestCheckout", Passes: 40, Fails: 10,
+				Tallies: []runner.Tally{
+					{Condition: runner.Condition{CPU: 1}, Passes: 25, Fails: 0},
+					{Condition: runner.Condition{CPU: 8}, Passes: 15, Fails: 10},
+				},
+				FirstFailure: []string{"    orders_test.go:12: checkout timed out"},
+				Repro:        "go test -run '^(TestCheckout)$' -count=25 -shuffle=42 -cpu=8 ./orders",
+			},
+		},
+		Elapsed: 90 * time.Second,
+	}
+	got := m.String()
+
+	for _, want := range []string{
+		mdMarker,
+		"### Flake check: 1 of 2 tests failed at least once",
+		"| `TestCheckout` | `./orders` | uses changed worker.Timeout | 10/50 | **flaky: fails about 20% of runs** |",
+		"| `TestStable` | `./orders` | changed | 0/200 | stable: fails <1.5% of runs (95% confidence) |",
+		"By condition: cpu=1: 0/25 failed · cpu=8: 10/25 failed",
+		"orders_test.go:12: checkout timed out",
+		"go test -run '^(TestCheckout)$' -count=25 -shuffle=42 -cpu=8 ./orders",
+		"budget 2m0s, took 1m30s, tests affected since `origin/main`",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("report missing %q\n\n%s", want, got)
+		}
+	}
+	// Failing tests are listed before stable ones.
+	if strings.Index(got, "`TestCheckout` |") > strings.Index(got, "`TestStable` |") {
+		t.Errorf("flaky test not listed first:\n%s", got)
+	}
+}
+
+func TestMarkdownReportNoTests(t *testing.T) {
+	got := mdReport{Base: "origin/main"}.String()
+	if !strings.HasPrefix(got, mdMarker) || !strings.Contains(got, "no affected tests") {
+		t.Errorf("got %q", got)
+	}
+}

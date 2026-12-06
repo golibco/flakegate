@@ -1,0 +1,112 @@
+name: flakegate
+description: Rerun the Go tests a pull request affects, and report flaky ones before they merge.
+branding:
+  icon: shield
+  color: orange
+
+inputs:
+  base:
+    description: Git ref to find affected tests against. Defaults to the pull request's base branch.
+    default: ""
+  budget:
+    description: Total time to spend rerunning tests, e.g. 2m.
+    default: 2m
+  race:
+    description: Also run under the race detector.
+    default: "false"
+  fail-on-flaky:
+    description: Fail the job when a test fails at least once.
+    default: "true"
+  comment:
+    description: Post the report as a pull request comment, updated on each push.
+    default: "true"
+  working-directory:
+    description: Directory of the Go module to check.
+    default: "."
+  github-token:
+    description: Token used to post the comment. Needs pull-requests write.
+    default: ${{ github.token }}
+
+outputs:
+  result:
+    description: "stable, flaky, or error"
+    value: ${{ steps.run.outputs.result }}
+
+runs:
+  using: composite
+  steps:
+    - name: Build flakegate
+      shell: bash
+      working-directory: ${{ github.action_path }}
+      run: go build -o "$RUNNER_TEMP/flakegate" .
+
+    - name: Rerun affected tests
+      id: run
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        BASE: ${{ inputs.base }}
+        BASE_REF: ${{ github.base_ref }}
+        BUDGET: ${{ inputs.budget }}
+        RACE: ${{ inputs.race }}
+      run: |
+        base="$BASE"
+        if [ -z "$base" ]; then
+          if [ -z "$BASE_REF" ]; then
+            echo "::error::flakegate needs a base: run on pull_request or set the base input"
+            echo "result=error" >> "$GITHUB_OUTPUT"
+            exit 1
+          fi
+          base="origin/$BASE_REF"
+        fi
+        if ! git rev-parse --verify --quiet "$base^{commit}" > /dev/null; then
+          echo "::error::$base not found; check out with fetch-depth: 0"
+          echo "result=error" >> "$GITHUB_OUTPUT"
+          exit 1
+        fi
+        set +e
+        "$RUNNER_TEMP/flakegate" -base "$base" -budget "$BUDGET" -race="$RACE" -markdown "$RUNNER_TEMP/flakegate.md"
+        code=$?
+        set -e
+        case $code in
+          0) echo "result=stable" >> "$GITHUB_OUTPUT" ;;
+          1) echo "result=flaky" >> "$GITHUB_OUTPUT" ;;
+          *) echo "result=error" >> "$GITHUB_OUTPUT" ;;
+        esac
+        if [ -f "$RUNNER_TEMP/flakegate.md" ]; then
+          cat "$RUNNER_TEMP/flakegate.md" >> "$GITHUB_STEP_SUMMARY"
+        fi
+
+    - name: Comment on the pull request
+      if: always() && inputs.comment == 'true' && github.event.pull_request.number != ''
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+        PR: ${{ github.event.pull_request.number }}
+        REPO: ${{ github.repository }}
+      run: |
+        [ -f "$RUNNER_TEMP/flakegate.md" ] || exit 0
+        # Update flakegate's earlier comment if there is one, so each push edits it in place.
+        id=$(gh api "repos/$REPO/issues/$PR/comments" --paginate \
+          --jq '[.[] | select(.body | startswith("<!-- flakegate -->"))][0].id // empty' | head -n1)
+        body=$(cat "$RUNNER_TEMP/flakegate.md")
+        if [ -n "$id" ]; then
+          gh api -X PATCH "repos/$REPO/issues/comments/$id" -f body="$body" > /dev/null
+        else
+          gh api "repos/$REPO/issues/$PR/comments" -f body="$body" > /dev/null
+        fi || echo "::warning::could not post the flakegate comment (pull requests from forks get a read-only token)"
+
+    - name: Set the job result
+      shell: bash
+      env:
+        RESULT: ${{ steps.run.outputs.result }}
+        FAIL_ON_FLAKY: ${{ inputs.fail-on-flaky }}
+      run: |
+        if [ "$RESULT" = error ]; then
+          echo "::error::flakegate could not run the tests; see the step above"
+          exit 1
+        fi
+        if [ "$RESULT" = flaky ] && [ "$FAIL_ON_FLAKY" = true ]; then
+          echo "::error::a test affected by this pull request failed at least once; see the report"
+          exit 1
+        fi
