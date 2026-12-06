@@ -79,9 +79,13 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-      - uses: golibco/flakegate@main
+      - uses: golibco/flakegate@v0.1.0
 ```
 
 flakegate then comments on each pull request with the results and fails the
 check if a test is flaky. Set `fail-on-flaky: "false"` under `with:` to only
 report.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
