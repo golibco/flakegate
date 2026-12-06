@@ -2,6 +2,7 @@ package runner
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -170,5 +171,57 @@ func TestRunBudgetSkippedTest(t *testing.T) {
 	}
 	if stable.Status() != "stable" || stable.Runs() < 1 {
 		t.Errorf("TestStable: %+v, want stable runs", stable)
+	}
+}
+
+// Unknown names fail before any of the budget is spent, not when their turn comes.
+func TestRunBudgetUnknownTestFailsFast(t *testing.T) {
+	start := time.Now()
+	results, err := RunBudget(context.Background(), []Target{
+		{Pkg: "./testdata/flaky", Test: "TestStable"},
+		{Pkg: "./testdata/flaky", Test: "TestDoesNotExist"},
+	}, Budget{Total: time.Minute, MaxRuns: 1000})
+	if err == nil || !strings.Contains(err.Error(), "TestDoesNotExist") || results != nil {
+		t.Fatalf("results %+v, err %v; want no results and an error naming TestDoesNotExist", results, err)
+	}
+	if took := time.Since(start); took > 30*time.Second {
+		t.Errorf("took %v to report an unknown test; want it before spending the 1m budget", took)
+	}
+}
+
+// A test that cannot be run is reported as an error, and the tests after it still run.
+func TestRunBudgetKeepsGoingAfterError(t *testing.T) {
+	results, err := RunBudget(context.Background(), []Target{
+		{Pkg: "./testdata/crash", Test: "TestCrash"},
+		{Pkg: "./testdata/flaky", Test: "TestStable"},
+	}, Budget{Total: 4 * time.Second, MaxRuns: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(results) != 2 {
+		t.Fatalf("got %d results, want 2", len(results))
+	}
+	crash, stable := results[0], results[1]
+	if crash.Status() != "error" || crash.Err == "" {
+		t.Errorf("TestCrash: %+v, want status error with a message", crash)
+	}
+	if stable.Status() != "stable" || stable.Runs() < 1 {
+		t.Errorf("TestStable: %+v, want stable runs", stable)
+	}
+}
+
+// Cancelling a run returns what finished before it, not nothing.
+func TestRunBudgetCancelledKeepsResults(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	results, err := RunBudget(ctx, []Target{
+		{Pkg: "./testdata/flaky", Test: "TestStable"},
+		{Pkg: "./testdata/flaky", Test: "TestFoo"},
+	}, Budget{Total: 2 * time.Minute, MaxRuns: 100_000})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("err = %v, want the context's deadline error", err)
+	}
+	if len(results) == 0 || results[0].Name != "TestStable" || results[0].Runs() < 1 || results[0].Status() != "stable" {
+		t.Errorf("results = %+v, want TestStable's runs from before the cancel", results)
 	}
 }

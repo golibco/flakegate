@@ -21,6 +21,7 @@ type mdReport struct {
 	Reasons map[string]string // "pkg name" -> why the test was picked
 	Results []runner.Result
 	Elapsed time.Duration
+	Stopped string // why the run ended before every test was checked; empty if it did not
 }
 
 func (m mdReport) String() string {
@@ -32,22 +33,39 @@ func (m mdReport) String() string {
 		return b.String()
 	}
 
-	bad, skipped := 0, 0
+	bad, skipped, errored := 0, 0, 0
 	for _, r := range m.Results {
 		if r.Fails > 0 {
 			bad++
 		}
-		if r.Status() == "skipped" {
+		switch r.Status() {
+		case "skipped":
 			skipped++
+		case "error":
+			errored++
 		}
 	}
+	var notes []string
+	if errored > 0 {
+		notes = append(notes, fmt.Sprintf("%d could not be run", errored))
+	}
+	if skipped > 0 {
+		notes = append(notes, fmt.Sprintf("%d skipped", skipped))
+	}
+	note := ""
+	if len(notes) > 0 {
+		note = " (" + strings.Join(notes, ", ") + ")"
+	}
 	switch {
-	case bad == 0 && skipped > 0:
-		fmt.Fprintf(&b, "### Flake check: %s, none failed (%d skipped)\n\n", plural(len(m.Results), "test"), skipped)
-	case bad == 0:
-		fmt.Fprintf(&b, "### Flake check: %s, all stable\n\n", plural(len(m.Results), "test"))
+	case bad > 0:
+		fmt.Fprintf(&b, "### Flake check: %d of %s failed at least once%s\n\n", bad, plural(len(m.Results), "test"), note)
+	case note != "":
+		fmt.Fprintf(&b, "### Flake check: %s, none failed%s\n\n", plural(len(m.Results), "test"), note)
 	default:
-		fmt.Fprintf(&b, "### Flake check: %d of %s failed at least once\n\n", bad, plural(len(m.Results), "test"))
+		fmt.Fprintf(&b, "### Flake check: %s, all stable\n\n", plural(len(m.Results), "test"))
+	}
+	if m.Stopped != "" {
+		b.WriteString("**Stopped early:** " + cell(m.Stopped) + ". The results below are partial.\n\n")
 	}
 
 	withWhy := len(m.Reasons) > 0
@@ -57,9 +75,11 @@ func (m mdReport) String() string {
 		b.WriteString("| Test | Package | Failed runs | Result |\n| --- | --- | --- | --- |\n")
 	}
 	for _, r := range sortedBad(m.Results) {
-		result := r.Status() + ": " + verdict(r)
-		if r.Fails > 0 {
+		result := cell(r.Status() + ": " + verdict(r))
+		if r.Fails > 0 || r.Err != "" {
 			result = "**" + result + "**"
+		}
+		if r.Fails > 0 {
 			if d, ok := diagnose.Explain(r); ok && d.Cause != "unknown" {
 				result += ", likely " + d.Cause
 			}
@@ -73,11 +93,14 @@ func (m mdReport) String() string {
 	}
 
 	for _, r := range m.Results {
-		if r.Fails == 0 {
+		if r.Fails == 0 && r.Err == "" {
 			continue
 		}
 		fmt.Fprintf(&b, "\n<details><summary><code>%s</code> %s: details and reproduce command</summary>\n\n", r.Name, r.Status())
-		if d, ok := diagnose.Explain(r); ok {
+		if r.Err != "" {
+			b.WriteString("Could not finish running it:\n\n```text\n" + strings.TrimSpace(r.Err) + "\n```\n\n")
+		}
+		if d, ok := diagnose.Explain(r); ok && r.Fails > 0 {
 			ev := cell(strings.Join(d.Evidence, "; "))
 			if ev != "" {
 				ev = strings.ToUpper(ev[:1]) + ev[1:] + "."
@@ -119,16 +142,16 @@ func (m mdReport) String() string {
 	return b.String()
 }
 
-// sortedBad lists failing and flaky tests first, keeping the order within each group.
+// sortedBad lists failing, flaky and errored tests first, keeping the order within each group.
 func sortedBad(rs []runner.Result) []runner.Result {
 	out := make([]runner.Result, 0, len(rs))
 	for _, r := range rs {
-		if r.Fails > 0 {
+		if r.Fails > 0 || r.Err != "" {
 			out = append(out, r)
 		}
 	}
 	for _, r := range rs {
-		if r.Fails == 0 {
+		if r.Fails == 0 && r.Err == "" {
 			out = append(out, r)
 		}
 	}

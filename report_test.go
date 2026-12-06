@@ -74,3 +74,26 @@ func TestMarkdownReportSkipped(t *testing.T) {
 		}
 	}
 }
+
+func TestMarkdownReportErrorAndStopped(t *testing.T) {
+	got := mdReport{
+		Stopped: "stopped early after 2 of 3 tests: context canceled",
+		Results: []runner.Result{
+			{Pkg: ".", Name: "TestStable", Passes: 100},
+			{Pkg: ".", Name: "TestCrash", Passes: 4, Err: "go test failed before running any test: exit status 3"},
+		},
+	}.String()
+	for _, want := range []string{
+		"### Flake check: 2 tests, none failed (1 could not be run)",
+		"**Stopped early:** stopped early after 2 of 3 tests: context canceled. The results below are partial.",
+		"| `TestCrash` | `.` | 0/4 | **error: could not finish running it after 4 runs: go test failed before running any test: exit status 3** |",
+		"Could not finish running it:",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("report missing %q\n\n%s", want, got)
+		}
+	}
+	if strings.Index(got, "`TestCrash` |") > strings.Index(got, "`TestStable` |") {
+		t.Errorf("errored test not listed first:\n%s", got)
+	}
+}
