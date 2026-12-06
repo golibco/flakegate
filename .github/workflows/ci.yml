@@ -22,6 +22,21 @@ jobs:
       - run: go vet ./...
       - run: go test -race ./...
 
+  # The action must build for callers whose go.mod needs an older Go than
+  # flakegate's: their setup-go installs that Go and sets GOTOOLCHAIN=local.
+  build-with-older-go:
+    name: build with older Go
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+      - name: Build as action.yml does
+        env:
+          GOTOOLCHAIN: auto
+        run: go build -o "$RUNNER_TEMP/flakegate" .
+
   # Run flakegate on its own pull requests, using the action in this repo.
   flakegate:
     name: flakegate
