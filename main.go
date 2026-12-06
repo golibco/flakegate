@@ -43,6 +43,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	maxRuns := fs.Int("max-runs", 1000, "most runs per test within the budget")
 	count := fs.Int("count", 0, "run each test exactly this many times instead of using -budget")
 	race := fs.Bool("race", false, "also run under the race detector (slower; needs cgo)")
+	markdown := fs.String("markdown", "", "also write the report as Markdown to this file, e.g. for a PR comment")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -58,8 +59,21 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		}
 	}
 
+	md := mdReport{Base: *base, Budget: *budget, Count: *count, Reasons: map[string]string{}}
+	writeMD := func() bool {
+		if *markdown == "" {
+			return true
+		}
+		if err := os.WriteFile(*markdown, []byte(md.String()), 0o644); err != nil {
+			fmt.Fprintln(stderr, "flakegate:", err)
+			return false
+		}
+		return true
+	}
+
 	var targets []runner.Target
 	if len(names) > 0 {
+		md.Base = ""
 		for _, n := range names {
 			targets = append(targets, runner.Target{Pkg: *pkg, Test: n})
 		}
@@ -71,6 +85,9 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		}
 		if len(found) == 0 {
 			fmt.Fprintf(stdout, "no affected tests since %s\n", *base)
+			if !writeMD() {
+				return 2
+			}
 			return 0
 		}
 		fmt.Fprintf(stdout, "%s affected since %s:\n", plural(len(found), "test"), *base)
@@ -78,6 +95,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		for _, t := range found {
 			fmt.Fprintf(tw, "  %s\t%s\t%s\n", t.Pkg, t.Name, t.Reason)
 			targets = append(targets, runner.Target{Pkg: t.Pkg, Test: t.Name})
+			md.Reasons[t.Pkg+" "+t.Name] = t.Reason
 		}
 		tw.Flush()
 		fmt.Fprintln(stdout)
@@ -112,7 +130,11 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 			printDetails(stdout, r)
 		}
 	}
-	fmt.Fprintf(stdout, "\n%s in %s\n", plural(len(results), "test"), time.Since(start).Round(100*time.Millisecond))
+	md.Results, md.Elapsed = results, time.Since(start)
+	fmt.Fprintf(stdout, "\n%s in %s\n", plural(len(results), "test"), md.Elapsed.Round(100*time.Millisecond))
+	if !writeMD() {
+		return 2
+	}
 	return code
 }
 
