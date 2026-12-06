@@ -1,0 +1,109 @@
+package diagnose
+
+import (
+	"strings"
+	"testing"
+
+	"github.com/golibco/flakegate/internal/runner"
+)
+
+func tally(cpu int, stress bool, passes, fails int) runner.Tally {
+	return runner.Tally{Condition: runner.Condition{CPU: cpu, Stress: stress}, Passes: passes, Fails: fails}
+}
+
+func TestExplain(t *testing.T) {
+	cases := []struct {
+		name     string
+		r        runner.Result
+		cause    string
+		evidence string // a substring of the joined evidence
+	}{
+		{
+			name:     "race detector",
+			r:        runner.Result{Passes: 9, Fails: 1, Race: true, FirstFailure: []string{"WARNING: DATA RACE"}},
+			cause:    "data race",
+			evidence: "race detector reported",
+		},
+		{
+			name:     "timeout message",
+			r:        runner.Result{Passes: 9, Fails: 1, FirstFailure: []string{"flaky_test.go:22: worker did not finish within 10ms"}},
+			cause:    "async wait",
+			evidence: `"did not finish"`,
+		},
+		{
+			name:     "context deadline",
+			r:        runner.Result{Passes: 9, Fails: 1, FirstFailure: []string{"x_test.go:5: context deadline exceeded"}},
+			cause:    "async wait",
+			evidence: "deadline exceeded",
+		},
+		{
+			name:     "port in use",
+			r:        runner.Result{Passes: 9, Fails: 1, FirstFailure: []string{"listen tcp :8080: bind: address already in use"}},
+			cause:    "network or port",
+			evidence: "address already in use",
+		},
+		{
+			name: "only with several CPUs",
+			r: runner.Result{Passes: 46, Fails: 4, FirstFailure: []string{"got 1, want 2"},
+				Tallies: []runner.Tally{tally(1, false, 25, 0), tally(8, false, 21, 4)}},
+			cause:    "concurrency",
+			evidence: "fails only with several CPUs (4/25) and never with one (0/25)",
+		},
+		{
+			name: "more under stress",
+			r: runner.Result{Passes: 53, Fails: 7, FirstFailure: []string{"got 1, want 2"},
+				Tallies: []runner.Tally{tally(8, false, 20, 1), tally(8, true, 13, 7), tally(1, false, 20, 1)}},
+			cause:    "timing",
+			evidence: "fails more while the CPUs are busy (7/20 vs 2/42)",
+		},
+		{
+			// From flakegate's own CI: a test that assumed a run count within a time budget.
+			name: "only under stress, few runs",
+			r: runner.Result{Passes: 14, Fails: 3, FirstFailure: []string{`runner_test.go:106: TestStable: 0/35 failed, status "stable"; want 0/500 stable`},
+				Tallies: []runner.Tally{tally(1, false, 7, 0), tally(4, false, 7, 0), tally(4, true, 0, 3)}},
+			cause:    "timing",
+			evidence: "fails more while the CPUs are busy (3/3 vs 0/14)",
+		},
+		{
+			name: "too few runs to tell",
+			r: runner.Result{Passes: 3, Fails: 2, FirstFailure: []string{"got 1, want 2"},
+				Tallies: []runner.Tally{tally(1, false, 1, 0), tally(8, false, 2, 2)}},
+			cause: "unknown",
+		},
+		{
+			name:     "duplicate row",
+			r:        runner.Result{Passes: 9, Fails: 1, FirstFailure: []string{"insert: user already exists"}},
+			cause:    "shared state or test order",
+			evidence: "already exists",
+		},
+		{
+			name: "no pattern",
+			r: runner.Result{Passes: 18, Fails: 2, FirstFailure: []string{"got 3, want 4"},
+				Tallies: []runner.Tally{tally(1, false, 9, 1), tally(8, false, 9, 1)}},
+			cause: "unknown",
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			d, ok := Explain(c.r)
+			if !ok {
+				t.Fatal("Explain returned false for a failing test")
+			}
+			if d.Cause != c.cause {
+				t.Errorf("cause = %q, want %q (%s)", d.Cause, c.cause, d)
+			}
+			if got := strings.Join(d.Evidence, "; "); !strings.Contains(got, c.evidence) {
+				t.Errorf("evidence = %q, want it to contain %q", got, c.evidence)
+			}
+			if d.Advice == "" {
+				t.Error("no advice")
+			}
+		})
+	}
+}
+
+func TestExplainStable(t *testing.T) {
+	if _, ok := Explain(runner.Result{Passes: 100}); ok {
+		t.Error("Explain returned a cause for a test that never failed")
+	}
+}
