@@ -15,21 +15,61 @@ import (
 	"time"
 )
 
+// Condition is a setting tests are run under to expose different kinds of flakiness.
+type Condition struct {
+	CPU  int  // GOMAXPROCS for the run (go test -cpu); 0 means the default
+	Race bool // run under the race detector
+}
+
+func (c Condition) String() string {
+	s := "default"
+	if c.CPU > 0 {
+		s = fmt.Sprintf("cpu=%d", c.CPU)
+	}
+	if c.Race {
+		s += ",race"
+	}
+	return s
+}
+
+// args returns the go test flags for c.
+func (c Condition) args() []string {
+	var a []string
+	if c.CPU > 0 {
+		a = append(a, fmt.Sprintf("-cpu=%d", c.CPU))
+	}
+	if c.Race {
+		a = append(a, "-race")
+	}
+	return a
+}
+
 // Options says which tests to rerun and how many times.
 type Options struct {
-	Pkg     string        // package to test, e.g. "./pkg/orders"
-	Tests   []string      // top-level test names, e.g. "TestFoo"
-	Count   int           // runs per test
-	Dir     string        // working directory for go test; empty means the current one
-	Timeout time.Duration // go test -timeout for the whole invocation; 0 means go's default (10m)
+	Pkg       string        // package to test, e.g. "./pkg/orders"
+	Tests     []string      // top-level test names, e.g. "TestFoo"
+	Count     int           // runs per test
+	Dir       string        // working directory for go test; empty means the current one
+	Timeout   time.Duration // go test -timeout for the whole invocation; 0 means go's default (10m)
+	Condition Condition
+}
+
+// Tally counts the runs of a test under one condition.
+type Tally struct {
+	Condition
+	Passes, Fails int
 }
 
 // Result is the outcome of all runs of one test.
 type Result struct {
-	Pkg    string
-	Name   string
-	Passes int
-	Fails  int
+	Pkg          string
+	Name         string
+	Passes       int
+	Fails        int
+	Tallies      []Tally  // runs per condition, in the order first run
+	Race         bool     // the race detector reported a data race in this test
+	FirstFailure []string // the test's own output from its first failed run
+	Repro        string   // a go test command that replays the first failed run
 }
 
 // Runs is the number of runs that finished.
@@ -65,11 +105,38 @@ func (r Result) MaxFailRate() float64 {
 	return 1 - math.Pow(0.05, 1/float64(r.Runs()))
 }
 
+// add merges the runs in o into r, keeping r's first failure if it has one.
+func (r *Result) add(o Result) {
+	r.Passes += o.Passes
+	r.Fails += o.Fails
+	r.Race = r.Race || o.Race
+	if r.FirstFailure == nil && o.FirstFailure != nil {
+		r.FirstFailure, r.Repro = o.FirstFailure, o.Repro
+	}
+	for _, t := range o.Tallies {
+		found := false
+		for i := range r.Tallies {
+			if r.Tallies[i].Condition == t.Condition {
+				r.Tallies[i].Passes += t.Passes
+				r.Tallies[i].Fails += t.Fails
+				found = true
+			}
+		}
+		if !found {
+			r.Tallies = append(r.Tallies, t)
+		}
+	}
+}
+
 // event is one line of `go test -json` output.
 type event struct {
 	Action string
 	Test   string
+	Output string
 }
+
+// maxFailureLines caps how much of a failed run's output is kept.
+const maxFailureLines = 8
 
 // Run runs the tests Count times with `go test -json -shuffle=on` and returns
 // one Result per test, in the order given.
@@ -89,6 +156,7 @@ func Run(ctx context.Context, opts Options) ([]Result, error) {
 		"-run", RunPattern(opts.Tests),
 		fmt.Sprintf("-count=%d", opts.Count),
 		"-shuffle=on"}
+	args = append(args, opts.Condition.args()...)
 	if opts.Timeout > 0 {
 		args = append(args, "-timeout="+opts.Timeout.String())
 	}
@@ -100,9 +168,11 @@ func Run(ctx context.Context, opts Options) ([]Result, error) {
 	runErr := cmd.Run() // exits non-zero whenever a test fails, so judge by the events
 
 	byName := make(map[string]*Result, len(opts.Tests))
+	current := map[string][]string{} // output of each test's run in progress
 	for _, name := range opts.Tests {
 		byName[name] = &Result{Pkg: pkg, Name: name}
 	}
+	seed := ""
 	sc := bufio.NewScanner(&stdout)
 	sc.Buffer(make([]byte, 0, 64*1024), 10*1024*1024)
 	for sc.Scan() {
@@ -110,15 +180,38 @@ func Run(ctx context.Context, opts Options) ([]Result, error) {
 		if err := json.Unmarshal(sc.Bytes(), &ev); err != nil {
 			continue // not a JSON event, e.g. stray output
 		}
-		r, ok := byName[ev.Test] // subtests ("TestFoo/x") and package events are skipped
-		if !ok {
+		if ev.Test == "" && ev.Action == "output" && strings.HasPrefix(ev.Output, "-test.shuffle ") {
+			seed = strings.TrimSpace(strings.TrimPrefix(ev.Output, "-test.shuffle "))
 			continue
 		}
-		switch ev.Action {
-		case "pass":
+		name, _, _ := strings.Cut(ev.Test, "/") // fold subtest output into its test
+		r, ok := byName[name]
+		if !ok {
+			continue // package events
+		}
+		switch {
+		case ev.Action == "run" && ev.Test == name:
+			current[name] = nil
+		case ev.Action == "output":
+			if strings.Contains(ev.Output, "WARNING: DATA RACE") || strings.Contains(ev.Output, "race detected during execution of test") {
+				r.Race = true
+			}
+			if keepLine(ev.Output) {
+				current[name] = append(current[name], strings.TrimRight(ev.Output, "\n"))
+			}
+		case ev.Action == "pass" && ev.Test == name:
 			r.Passes++
-		case "fail":
+		case ev.Action == "fail" && ev.Test == name:
 			r.Fails++
+			if r.FirstFailure == nil {
+				r.FirstFailure = current[name]
+				if len(r.FirstFailure) > maxFailureLines {
+					r.FirstFailure = r.FirstFailure[:maxFailureLines]
+				}
+				if r.FirstFailure == nil {
+					r.FirstFailure = []string{}
+				}
+			}
 		}
 	}
 	if err := sc.Err(); err != nil {
@@ -132,6 +225,10 @@ func Run(ctx context.Context, opts Options) ([]Result, error) {
 		if r.Runs() == 0 {
 			missing = append(missing, name)
 		}
+		r.Tallies = []Tally{{Condition: opts.Condition, Passes: r.Passes, Fails: r.Fails}}
+		if r.Fails > 0 {
+			r.Repro = repro(name, opts, pkg, seed)
+		}
 		results = append(results, *r)
 	}
 	if len(missing) == len(opts.Tests) && runErr != nil {
@@ -142,6 +239,32 @@ func Run(ctx context.Context, opts Options) ([]Result, error) {
 		return nil, fmt.Errorf("tests not found in %s: %s", pkg, strings.Join(missing, ", "))
 	}
 	return results, nil
+}
+
+// keepLine reports whether a line of test output is worth showing in a failure:
+// the test's own messages, not go test's === RUN / --- FAIL bookkeeping.
+func keepLine(s string) bool {
+	t := strings.TrimSpace(s)
+	if t == "" {
+		return false
+	}
+	for _, p := range []string{"=== ", "--- ", "PASS", "FAIL"} {
+		if strings.HasPrefix(t, p) {
+			return false
+		}
+	}
+	return true
+}
+
+// repro returns a go test command that replays the same call for one test:
+// same count, shuffle seed and condition. Timing flakes may still need a few tries.
+func repro(name string, opts Options, pkg, seed string) string {
+	parts := []string{"go test", "-run '" + RunPattern([]string{name}) + "'", fmt.Sprintf("-count=%d", opts.Count)}
+	if seed != "" {
+		parts = append(parts, "-shuffle="+seed)
+	}
+	parts = append(parts, opts.Condition.args()...)
+	return strings.Join(append(parts, pkg), " ")
 }
 
 // RunPattern builds a -run regexp that matches exactly the given top-level tests.
@@ -173,23 +296,34 @@ type Target struct {
 	Test string
 }
 
-// RunBudget spends about budget rerunning the targets, one at a time. Each gets
+// Budget says how to spend time across targets.
+type Budget struct {
+	Total      time.Duration
+	MaxRuns    int         // most runs per test
+	Conditions []Condition // rotated round by round; empty means one default condition
+}
+
+// RunBudget spends about b.Total rerunning the targets, one at a time. Each gets
 // an equal share of the time left when its turn comes, so time one test does
-// not use (it is fast, or failed early) goes to the tests after it. Within its
-// share a test runs in rounds sized from the time per run measured so far, so
-// fast tests get many runs and slow ones few, up to maxRuns each.
-func RunBudget(ctx context.Context, targets []Target, budget time.Duration, maxRuns int) ([]Result, error) {
-	if budget <= 0 {
-		return nil, fmt.Errorf("budget must be positive, got %v", budget)
+// not use (it is fast, or settled early) goes to the tests after it. Within its
+// share a test runs in rounds, rotating through the conditions and sized from
+// the time per run measured under each, so fast tests get many runs and slow
+// ones few, up to b.MaxRuns each.
+func RunBudget(ctx context.Context, targets []Target, b Budget) ([]Result, error) {
+	if b.Total <= 0 {
+		return nil, fmt.Errorf("budget must be positive, got %v", b.Total)
 	}
-	if maxRuns < 1 {
-		return nil, fmt.Errorf("max runs must be at least 1, got %d", maxRuns)
+	if b.MaxRuns < 1 {
+		return nil, fmt.Errorf("max runs must be at least 1, got %d", b.MaxRuns)
 	}
-	deadline := time.Now().Add(budget)
+	if len(b.Conditions) == 0 {
+		b.Conditions = []Condition{{}}
+	}
+	deadline := time.Now().Add(b.Total)
 	results := make([]Result, 0, len(targets))
 	for i, t := range targets {
 		share := time.Until(deadline) / time.Duration(len(targets)-i)
-		r, err := runFor(ctx, t, share, maxRuns)
+		r, err := runFor(ctx, t, share, b)
 		if err != nil {
 			return nil, err
 		}
@@ -198,38 +332,72 @@ func RunBudget(ctx context.Context, targets []Target, budget time.Duration, maxR
 	return results, nil
 }
 
-// stopAfterFails ends a test that has failed this many times and never passed: it is failing, not flaky.
-const stopAfterFails = 3
+const (
+	// stopAfterFails ends a test that has failed this many times and never passed: it is failing, not flaky.
+	stopAfterFails = 3
+	// minRunsPerCondition is how many runs each condition gets before a flaky
+	// test stops, so the report can say which conditions it fails under.
+	minRunsPerCondition = 20
+)
 
-func runFor(ctx context.Context, t Target, share time.Duration, maxRuns int) (Result, error) {
+func runFor(ctx context.Context, t Target, share time.Duration, b Budget) (Result, error) {
 	total := Result{Pkg: t.Pkg, Name: t.Test}
+	n := len(b.Conditions)
+	capPer := (b.MaxRuns + n - 1) / n  // runs allowed per condition
+	perRun := make([]time.Duration, n) // measured time per run under each condition; 0 = not yet
+	runs := make([]int, n)
 	start := time.Now()
-	count := 1 // the first round also measures compile time, so its estimate errs long
-	for {
+	var roundBudget time.Duration
+	for round := 0; ; round++ {
+		ci := round % n
+		if ci == 0 { // a new cycle: split what is left evenly across the conditions
+			roundBudget = (share - time.Since(start)) / time.Duration(n)
+		}
+		left := share - time.Since(start)
+		if round > 0 && (left <= 0 || (perRun[ci] > 0 && left < perRun[ci])) {
+			return total, nil
+		}
+		count := 1 // first run under a condition measures it (and compiles, so it errs long)
+		if perRun[ci] > 0 {
+			count = max(1, int(roundBudget/perRun[ci]))
+		}
+		count = min(count, capPer-runs[ci])
+		if count < 1 {
+			if allAt(runs, capPer) {
+				return total, nil
+			}
+			continue
+		}
+
 		roundStart := time.Now()
 		rs, err := Run(ctx, Options{
 			Dir: t.Dir, Pkg: t.Pkg, Tests: []string{t.Test}, Count: count,
-			Timeout: max(2*share, time.Minute), // a hung test should not run forever
+			Condition: b.Conditions[ci],
+			Timeout:   max(2*share, time.Minute), // a hung test should not run forever
 		})
 		if err != nil {
 			return Result{}, err
 		}
-		total.Passes += rs[0].Passes
-		total.Fails += rs[0].Fails
+		perRun[ci] = max(time.Since(roundStart)/time.Duration(count), time.Microsecond)
+		runs[ci] += count
+		total.add(rs[0])
 
 		switch {
-		case total.Fails > 0 && total.Passes > 0: // flaky: known, no need to spend more
-			return total, nil
 		case total.Fails >= stopAfterFails && total.Passes == 0:
 			return total, nil
-		case total.Runs() >= maxRuns:
+		case total.Status() == "flaky" && allAt(runs, min(minRunsPerCondition, capPer)):
+			return total, nil // flaky, and every condition has had enough runs to compare
+		case allAt(runs, capPer):
 			return total, nil
 		}
-		perRun := time.Since(roundStart) / time.Duration(count)
-		left := share - time.Since(start)
-		if perRun <= 0 || left < perRun {
-			return total, nil
-		}
-		count = min(int(left/perRun), maxRuns-total.Runs())
 	}
+}
+
+func allAt(runs []int, n int) bool {
+	for _, r := range runs {
+		if r < n {
+			return false
+		}
+	}
+	return true
 }

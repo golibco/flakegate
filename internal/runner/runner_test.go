@@ -75,12 +75,13 @@ func TestMaxFailRate(t *testing.T) {
 }
 
 func TestRunBudget(t *testing.T) {
-	budget := 4 * time.Second
+	budget := 6 * time.Second
 	start := time.Now()
+	conds := []Condition{{CPU: 1}, {CPU: 4}}
 	results, err := RunBudget(context.Background(), []Target{
 		{Pkg: "./testdata/flaky", Test: "TestFoo"},
 		{Pkg: "./testdata/flaky", Test: "TestStable"},
-	}, budget, 500)
+	}, Budget{Total: budget, MaxRuns: 500, Conditions: conds})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -89,11 +90,44 @@ func TestRunBudget(t *testing.T) {
 	}
 	foo, stable := results[0], results[1]
 	if foo.Status() != "flaky" {
-		t.Errorf("TestFoo: %d/%d failed, status %q; want flaky", foo.Fails, foo.Runs(), foo.Status())
+		t.Fatalf("TestFoo: %d/%d failed, status %q; want flaky", foo.Fails, foo.Runs(), foo.Status())
 	}
-	// TestFoo stops at its first failure, leaving most of the budget to TestStable,
-	// which takes microseconds per run, so it should reach the cap.
+	if len(foo.Tallies) != 2 || foo.Tallies[0].Condition != conds[0] || foo.Tallies[1].Condition != conds[1] {
+		t.Errorf("TestFoo tallies = %+v, want one per condition", foo.Tallies)
+	}
+	if got := strings.Join(foo.FirstFailure, "\n"); !strings.Contains(got, "worker did not finish within 10ms") {
+		t.Errorf("TestFoo first failure = %q, want the t.Fatal message", got)
+	}
+	if !strings.Contains(foo.Repro, "-run '^(TestFoo)$'") || !strings.Contains(foo.Repro, "-shuffle=") || !strings.Contains(foo.Repro, "-cpu=") {
+		t.Errorf("TestFoo repro = %q, want -run, -shuffle and -cpu", foo.Repro)
+	}
+	// TestStable takes microseconds per run, so it should reach the cap.
 	if stable.Status() != "stable" || stable.Runs() != 500 {
 		t.Errorf("TestStable: %d/%d failed, status %q; want 0/500 stable", stable.Fails, stable.Runs(), stable.Status())
+	}
+	if stable.Repro != "" || stable.FirstFailure != nil {
+		t.Errorf("TestStable has failure details: %+v", stable)
+	}
+}
+
+func TestRunDetectsRace(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds with -race")
+	}
+	opts := Options{Pkg: "./testdata/flaky", Tests: []string{"TestRace"}, Count: 3}
+	rs, err := Run(context.Background(), opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rs[0].Status() != "stable" || rs[0].Race {
+		t.Errorf("without -race: %+v, want stable with no race", rs[0])
+	}
+	opts.Condition = Condition{Race: true}
+	rs, err = Run(context.Background(), opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rs[0].Fails == 0 || !rs[0].Race || !strings.Contains(rs[0].Repro, " -race ") {
+		t.Errorf("with -race: %+v, want failures, a race and -race in the repro", rs[0])
 	}
 }

@@ -29,3 +29,14 @@ func TestStable(t *testing.T) {
 		t.Fatal("math is broken")
 	}
 }
+
+// TestRace has a data race: it always passes normally, and fails only under
+// the race detector.
+func TestRace(t *testing.T) {
+	n := 0
+	done := make(chan struct{})
+	go func() { n++; close(done) }()
+	n++
+	<-done
+	_ = n
+}
