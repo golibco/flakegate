@@ -59,3 +59,18 @@ func TestMarkdownReportNoTests(t *testing.T) {
 		t.Errorf("got %q", got)
 	}
 }
+
+func TestMarkdownReportSkipped(t *testing.T) {
+	got := mdReport{Results: []runner.Result{
+		{Pkg: ".", Name: "TestStable", Passes: 100},
+		{Pkg: ".", Name: "TestInteg", Skips: 1},
+	}}.String()
+	for _, want := range []string{
+		"### Flake check: 2 tests, none failed (1 skipped)",
+		"| `TestInteg` | `.` | 0/0 | skipped: skipped itself every run, so not checked |",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("report missing %q\n\n%s", want, got)
+		}
+	}
+}

@@ -246,6 +246,8 @@ func verdict(r runner.Result) string {
 		return "data race found by -race"
 	}
 	switch r.Status() {
+	case "skipped":
+		return "skipped itself every run, so not checked"
 	case "stable":
 		return "fails <" + percent(r.MaxFailRate()) + " of runs (95% confidence)"
 	case "flaky":

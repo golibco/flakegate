@@ -40,3 +40,8 @@ func TestRace(t *testing.T) {
 	<-done
 	_ = n
 }
+
+// TestSkip skips itself, like a test that needs an env var or another OS.
+func TestSkip(t *testing.T) {
+	t.Skip("needs INTEG_TESTS")
+}
