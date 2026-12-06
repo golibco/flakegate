@@ -101,9 +101,11 @@ func TestRunBudget(t *testing.T) {
 	if !strings.Contains(foo.Repro, "-run '^(TestFoo)$'") || !strings.Contains(foo.Repro, "-shuffle=") || !strings.Contains(foo.Repro, "-cpu=") {
 		t.Errorf("TestFoo repro = %q, want -run, -shuffle and -cpu", foo.Repro)
 	}
-	// TestStable takes microseconds per run, so it should reach the cap.
-	if stable.Status() != "stable" || stable.Runs() != 500 {
-		t.Errorf("TestStable: %d/%d failed, status %q; want 0/500 stable", stable.Fails, stable.Runs(), stable.Status())
+	// How many runs fit in the budget depends on the machine (flakegate's own
+	// CI found that asserting exactly 500 fails on a busy one), so check only
+	// that it ran, stayed stable and kept within the cap.
+	if stable.Status() != "stable" || stable.Runs() < 1 || stable.Runs() > 500 {
+		t.Errorf("TestStable: %d/%d failed, status %q; want stable with 1 to 500 runs", stable.Fails, stable.Runs(), stable.Status())
 	}
 	if stable.Repro != "" || stable.FirstFailure != nil {
 		t.Errorf("TestStable has failure details: %+v", stable)

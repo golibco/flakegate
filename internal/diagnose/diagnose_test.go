@@ -57,6 +57,20 @@ func TestExplain(t *testing.T) {
 			evidence: "fails more while the CPUs are busy (7/20 vs 2/42)",
 		},
 		{
+			// From flakegate's own CI: a test that assumed a run count within a time budget.
+			name: "only under stress, few runs",
+			r: runner.Result{Passes: 14, Fails: 3, FirstFailure: []string{`runner_test.go:106: TestStable: 0/35 failed, status "stable"; want 0/500 stable`},
+				Tallies: []runner.Tally{tally(1, false, 7, 0), tally(4, false, 7, 0), tally(4, true, 0, 3)}},
+			cause:    "timing",
+			evidence: "fails more while the CPUs are busy (3/3 vs 0/14)",
+		},
+		{
+			name: "too few runs to tell",
+			r: runner.Result{Passes: 3, Fails: 2, FirstFailure: []string{"got 1, want 2"},
+				Tallies: []runner.Tally{tally(1, false, 1, 0), tally(8, false, 2, 2)}},
+			cause: "unknown",
+		},
+		{
 			name:     "duplicate row",
 			r:        runner.Result{Passes: 9, Fails: 1, FirstFailure: []string{"insert: user already exists"}},
 			cause:    "shared state or test order",

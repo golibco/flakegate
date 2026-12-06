@@ -10,6 +10,7 @@ package diagnose
 
 import (
 	"fmt"
+	"math"
 	"regexp"
 	"strings"
 
@@ -95,12 +96,9 @@ func Explain(r runner.Result) (Diagnosis, bool) {
 	return Diagnosis{
 		Cause:    "unknown",
 		Advice:   "no known pattern matched; look for randomness, the current time, map iteration order or shared state",
-		Evidence: []string{"fails about equally under every condition"},
+		Evidence: []string{"no run condition stands out"},
 	}, true
 }
-
-// minRuns is the fewest runs under a condition before its 0 failures count as evidence.
-const minRuns = 20
 
 // compare looks for failures concentrated in some conditions: only with many
 // CPUs, only with one CPU, or more under CPU stress.
@@ -125,19 +123,48 @@ func compare(tallies []runner.Tally) (parallelOnly, serialOnly, worseUnderStress
 			calm.Fails += t.Fails
 		}
 	}
-	runs := func(t runner.Tally) int { return t.Passes + t.Fails }
-	rate := func(t runner.Tally) float64 { return float64(t.Fails) / float64(max(runs(t), 1)) }
-
-	if many.Fails >= 2 && one.Fails == 0 && runs(one) >= minRuns {
+	if one.Fails == 0 && worse(many, one) {
 		parallelOnly = fmt.Sprintf("fails only with several CPUs (%d/%d) and never with one (0/%d)", many.Fails, runs(many), runs(one))
 	}
-	if one.Fails >= 2 && many.Fails == 0 && runs(many) >= minRuns {
+	if many.Fails == 0 && worse(one, many) {
 		serialOnly = fmt.Sprintf("fails only with one CPU (%d/%d) and never with several (0/%d)", one.Fails, runs(one), runs(many))
 	}
-	if stressed.Fails >= 2 && runs(calm) >= minRuns && rate(stressed) >= 3*rate(calm) {
+	if worse(stressed, calm) {
 		worseUnderStress = fmt.Sprintf("fails more while the CPUs are busy (%d/%d vs %d/%d)", stressed.Fails, runs(stressed), calm.Fails, runs(calm))
 	}
 	return parallelOnly, serialOnly, worseUnderStress
+}
+
+func runs(t runner.Tally) int { return t.Passes + t.Fails }
+
+func rate(t runner.Tally) float64 { return float64(t.Fails) / float64(max(runs(t), 1)) }
+
+// worse reports whether a fails clearly more often than b: at least twice
+// the rate, and so much more that if b really failed as often as a, seeing
+// b's few failures would have a chance under 5% (a one-sided binomial test).
+func worse(a, b runner.Tally) bool {
+	if a.Fails < 2 || runs(b) == 0 || rate(a) < 2*rate(b) {
+		return false
+	}
+	return binomCDF(b.Fails, runs(b), rate(a)) < 0.05
+}
+
+// binomCDF is the chance of k or fewer successes in n trials with success chance p.
+func binomCDF(k, n int, p float64) float64 {
+	if p >= 1 {
+		if k >= n {
+			return 1
+		}
+		return 0
+	}
+	sum := 0.0
+	for i := 0; i <= k; i++ {
+		lc, _ := math.Lgamma(float64(n + 1))
+		li, _ := math.Lgamma(float64(i + 1))
+		lr, _ := math.Lgamma(float64(n - i + 1))
+		sum += math.Exp(lc - li - lr + float64(i)*math.Log(p) + float64(n-i)*math.Log1p(-p))
+	}
+	return sum
 }
 
 func quote(s string) string { return `"` + strings.TrimSpace(s) + `"` }
