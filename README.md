@@ -1,5 +1,10 @@
 # flakegate
 
+[![CI](https://github.com/golibco/flakegate/actions/workflows/ci.yml/badge.svg)](https://github.com/golibco/flakegate/actions/workflows/ci.yml)
+[![Go Reference](https://pkg.go.dev/badge/github.com/golibco/flakegate.svg)](https://pkg.go.dev/github.com/golibco/flakegate)
+[![Go Report Card](https://goreportcard.com/badge/github.com/golibco/flakegate)](https://goreportcard.com/report/github.com/golibco/flakegate)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
 Catch flaky Go tests in the pull request that adds them, before they merge.
 
 A flaky test passes sometimes and fails sometimes on the same code. flakegate
@@ -85,6 +90,16 @@ jobs:
 flakegate then comments on each pull request with the results and fails the
 check if a test is flaky. Set `fail-on-flaky: "false"` under `with:` to only
 report.
+
+The comment looks like this:
+
+> ### Flake check: 1 of 1 test failed at least once
+>
+> | Test | Package | Why picked | Failed runs | Result |
+> | --- | --- | --- | --- | --- |
+> | `TestCheckout` | `./orders` | uses changed worker.Timeout | 4/1000 | **flaky: fails about 0.40% of runs** |
+>
+> Each flaky test also gets its error message and a command to reproduce it.
 
 ## License
 
