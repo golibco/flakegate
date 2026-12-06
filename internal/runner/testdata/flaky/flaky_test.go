@@ -1,0 +1,31 @@
+// Package flaky holds test fixtures for the runner. It lives under testdata,
+// so `go test ./...` skips it; the runner tests run it by path.
+package flaky
+
+import (
+	"math/rand/v2"
+	"testing"
+	"time"
+)
+
+// TestFoo is flaky on purpose: a worker sleeps 0–11 ms but the test waits only
+// 10 ms, so it fails about 1 run in 6, like a real timing race.
+func TestFoo(t *testing.T) {
+	done := make(chan struct{})
+	go func() {
+		time.Sleep(time.Duration(rand.IntN(12)) * time.Millisecond)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Millisecond):
+		t.Fatal("worker did not finish within 10ms")
+	}
+}
+
+// TestStable always passes.
+func TestStable(t *testing.T) {
+	if 1+1 != 2 {
+		t.Fatal("math is broken")
+	}
+}
