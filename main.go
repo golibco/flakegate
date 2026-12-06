@@ -8,14 +8,20 @@
 // Or name the tests yourself, and run each a fixed number of times:
 //
 //	flakegate -pkg ./internal/runner/testdata/flaky -test TestFoo,TestStable -count 50
+//
+// To replay a failure seen under CPU stress, run any command while every CPU is busy:
+//
+//	flakegate stress -- go test -run '^(TestFoo)$' -count=20 ./pkg
 package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"os/signal"
 	"runtime"
 	"strings"
@@ -35,6 +41,9 @@ func main() {
 
 // run returns the exit code: 0 all stable, 1 a test failed at least once, 2 usage or run error.
 func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	if len(args) > 0 && args[0] == "stress" {
+		return runStress(ctx, args[1:], stdout, stderr)
+	}
 	fs := flag.NewFlagSet("flakegate", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	base := fs.String("base", "main", "git ref to compare against; tests affected since its merge base are rerun")
@@ -138,6 +147,32 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 	return code
+}
+
+// runStress runs a command while every CPU is kept busy, and returns its exit code.
+func runStress(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	if len(args) > 0 && args[0] == "--" {
+		args = args[1:]
+	}
+	if len(args) == 0 {
+		fmt.Fprintln(stderr, "usage: flakegate stress -- <command> [args...]")
+		return 2
+	}
+	cmd := exec.CommandContext(ctx, args[0], args[1:]...)
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, stdout, stderr
+	stop := runner.Stress(runtime.NumCPU())
+	err := cmd.Run()
+	stop()
+	var exit *exec.ExitError
+	switch {
+	case err == nil:
+		return 0
+	case errors.As(err, &exit):
+		return exit.ExitCode()
+	default:
+		fmt.Fprintln(stderr, "flakegate stress:", err)
+		return 2
+	}
 }
 
 // conditions are the settings budget runs rotate through: one CPU, which

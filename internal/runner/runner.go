@@ -174,7 +174,7 @@ func Run(ctx context.Context, opts Options) ([]Result, error) {
 	cmd.Stderr = &stderr
 	var stopStress func()
 	if opts.Condition.Stress {
-		stopStress = stress(runtime.NumCPU())
+		stopStress = Stress(runtime.NumCPU())
 	}
 	runErr := cmd.Run() // exits non-zero whenever a test fails, so judge by the events
 	if stopStress != nil {
@@ -274,24 +274,23 @@ func keepLine(s string) bool {
 // same count, shuffle seed and condition. Timing flakes may still need a few tries.
 func repro(name string, opts Options, pkg, seed string) string {
 	parts := []string{"go test", "-run '" + RunPattern([]string{name}) + "'", fmt.Sprintf("-count=%d", opts.Count)}
+	if opts.Condition.Stress {
+		parts = append([]string{"flakegate stress --"}, parts...)
+	}
 	if seed != "" {
 		parts = append(parts, "-shuffle="+seed)
 	}
 	parts = append(parts, opts.Condition.args()...)
-	cmd := strings.Join(append(parts, pkg), " ")
-	if opts.Condition.Stress {
-		cmd += "  # while every CPU is busy"
-	}
-	return cmd
+	return strings.Join(append(parts, pkg), " ")
 }
 
 // stressSink keeps the compiler from optimizing the stress loops away.
 var stressSink atomic.Int64
 
-// stress keeps n CPUs busy until the returned func is called. The busy loops
-// compete with the test process for CPU time, delaying its goroutines and
-// timers the way a loaded CI machine does.
-func stress(n int) (stop func()) {
+// Stress keeps n CPUs busy until the returned func is called. The busy loops
+// compete with other processes, such as a test binary, for CPU time, delaying
+// their goroutines and timers the way a loaded CI machine does.
+func Stress(n int) (stop func()) {
 	var done atomic.Bool
 	var wg sync.WaitGroup
 	for range n {

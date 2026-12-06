@@ -66,6 +66,10 @@ Common options:
 
 Run `flakegate -h` for all options.
 
+When a test fails only while the CPUs are busy, its reproduce command starts
+with `flakegate stress --`, which runs any command while every CPU is kept
+busy.
+
 ## Use it on pull requests
 
 Add this workflow to `.github/workflows/flakegate.yml`:
