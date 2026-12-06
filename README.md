@@ -53,7 +53,9 @@ TestCheckout flaky
 ```
 
 It exits with 0 if every test is stable, 1 if any test failed at least once,
-and 2 if it could not run.
+and 2 if it could not run. Test names are checked before any run, so a typo
+fails in seconds. If one test cannot be run, or you stop flakegate early, it
+still reports every result it has, and exits with 2.
 
 Common options:
 

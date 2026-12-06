@@ -24,3 +24,15 @@ func TestStressPassesExitCode(t *testing.T) {
 		t.Errorf("code %d with no command, want 2", code)
 	}
 }
+
+// A test flakegate cannot run is reported, with exit code 2, not swallowed.
+func TestRunReportsErroredTest(t *testing.T) {
+	for _, mode := range [][]string{{"-budget", "3s"}, {"-count", "2"}} {
+		var out, errOut bytes.Buffer
+		args := append([]string{"-pkg", "./internal/runner/testdata/crash", "-test", "TestCrash"}, mode...)
+		code := run(context.Background(), args, &out, &errOut)
+		if code != 2 || !strings.Contains(out.String(), "TestCrash") || !strings.Contains(out.String(), "could not finish running it") {
+			t.Errorf("%v: code %d, stdout %q, stderr %q; want 2 and TestCrash reported as an error", mode, code, out.String(), errOut.String())
+		}
+	}
+}

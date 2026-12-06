@@ -78,15 +78,19 @@ type Result struct {
 	Race         bool     // the race detector reported a data race in this test
 	FirstFailure []string // the test's own output from its first failed run
 	Repro        string   // a go test command that replays the first failed run
+	Err          string   // why flakegate could not finish checking this test; empty if it did
 }
 
 // Runs is the number of runs that finished.
 func (r Result) Runs() int { return r.Passes + r.Fails }
 
 // Status is "stable" (never failed), "flaky" (failed sometimes), "failing"
-// (failed every run) or "skipped" (skipped itself every run, so it was not checked).
+// (failed every run), "skipped" (skipped itself every run, so it was not
+// checked) or "error" (flakegate could not finish running it; see Err).
 func (r Result) Status() string {
 	switch {
+	case r.Err != "":
+		return "error"
 	case r.Runs() == 0 && r.Skips > 0:
 		return "skipped"
 	case r.Fails == 0:
@@ -192,6 +196,7 @@ func Run(ctx context.Context, opts Options) ([]Result, error) {
 		byName[name] = &Result{Pkg: pkg, Name: name}
 	}
 	seed := ""
+	var pkgOutput []string // output outside any test, e.g. a crash before the first one
 	sc := bufio.NewScanner(&stdout)
 	sc.Buffer(make([]byte, 0, 64*1024), 10*1024*1024)
 	for sc.Scan() {
@@ -202,6 +207,10 @@ func Run(ctx context.Context, opts Options) ([]Result, error) {
 		if ev.Test == "" && ev.Action == "output" && strings.HasPrefix(ev.Output, "-test.shuffle ") {
 			seed = strings.TrimSpace(strings.TrimPrefix(ev.Output, "-test.shuffle "))
 			continue
+		}
+		if ev.Test == "" && ev.Action == "output" && keepLine(ev.Output) && !strings.HasPrefix(ev.Output, "ok ") &&
+			len(pkgOutput) < maxFailureLines {
+			pkgOutput = append(pkgOutput, strings.TrimRight(ev.Output, "\n"))
 		}
 		name, _, _ := strings.Cut(ev.Test, "/") // fold subtest output into its test
 		r, ok := byName[name]
@@ -253,8 +262,8 @@ func Run(ctx context.Context, opts Options) ([]Result, error) {
 		results = append(results, *r)
 	}
 	if len(missing) == len(opts.Tests) && runErr != nil {
-		return nil, fmt.Errorf("go test failed before running any test: %v\n%s%s",
-			runErr, stderr.String(), buildOutput(stdout.Bytes()))
+		msg := strings.TrimSpace(stderr.String() + buildOutput(stdout.Bytes()) + strings.Join(pkgOutput, "\n"))
+		return nil, fmt.Errorf("go test failed before running any test: %v\n%s", runErr, msg)
 	}
 	if len(missing) > 0 {
 		return nil, fmt.Errorf("tests not found in %s: %s", pkg, strings.Join(missing, ", "))
@@ -341,6 +350,33 @@ func buildOutput(out []byte) string {
 	return b.String()
 }
 
+// Missing returns which of tests are not defined in pkg, using `go test -list`,
+// which compiles the package and names its tests without running them. It
+// fails if the package does not build.
+func Missing(ctx context.Context, dir, pkg string, tests []string) ([]string, error) {
+	if pkg == "" {
+		pkg = "."
+	}
+	cmd := exec.CommandContext(ctx, "go", "test", "-list", RunPattern(tests), pkg)
+	cmd.Dir = dir
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	if err := cmd.Run(); err != nil {
+		return nil, fmt.Errorf("listing tests in %s: %v\n%s%s", pkg, err, stdout.String(), stderr.String())
+	}
+	found := map[string]bool{}
+	for _, l := range strings.Split(stdout.String(), "\n") {
+		found[strings.TrimSpace(l)] = true
+	}
+	var missing []string
+	for _, t := range tests {
+		if !found[t] {
+			missing = append(missing, t)
+		}
+	}
+	return missing, nil
+}
+
 // Target is one test in one package.
 type Target struct {
 	Dir  string // working directory for go test; empty means the current one
@@ -361,6 +397,11 @@ type Budget struct {
 // share a test runs in rounds, rotating through the conditions and sized from
 // the time per run measured under each, so fast tests get many runs and slow
 // ones few, up to b.MaxRuns each.
+//
+// Test names are checked before any run, so a typo or a package that does not
+// build fails in seconds, not after the budget. A test that errors later, say
+// because its package stops building, gets Err set and the rest still run. If
+// ctx is cancelled, RunBudget returns the results so far along with ctx's error.
 func RunBudget(ctx context.Context, targets []Target, b Budget) ([]Result, error) {
 	if b.Total <= 0 {
 		return nil, fmt.Errorf("budget must be positive, got %v", b.Total)
@@ -371,17 +412,50 @@ func RunBudget(ctx context.Context, targets []Target, b Budget) ([]Result, error
 	if len(b.Conditions) == 0 {
 		b.Conditions = []Condition{{}}
 	}
+	if err := checkTargets(ctx, targets); err != nil {
+		return nil, err
+	}
 	deadline := time.Now().Add(b.Total)
 	results := make([]Result, 0, len(targets))
 	for i, t := range targets {
 		share := time.Until(deadline) / time.Duration(len(targets)-i)
 		r, err := runFor(ctx, t, share, b)
+		if ctx.Err() != nil {
+			if r.Runs() > 0 || r.Skips > 0 {
+				results = append(results, r)
+			}
+			return results, ctx.Err()
+		}
 		if err != nil {
-			return nil, err
+			r.Err = err.Error()
 		}
 		results = append(results, r)
 	}
 	return results, nil
+}
+
+// checkTargets fails if any target's test is not defined in its package.
+func checkTargets(ctx context.Context, targets []Target) error {
+	type key struct{ dir, pkg string }
+	var order []key
+	byPkg := map[key][]string{}
+	for _, t := range targets {
+		k := key{t.Dir, t.Pkg}
+		if _, ok := byPkg[k]; !ok {
+			order = append(order, k)
+		}
+		byPkg[k] = append(byPkg[k], t.Test)
+	}
+	for _, k := range order {
+		missing, err := Missing(ctx, k.dir, k.pkg, byPkg[k])
+		if err != nil {
+			return err
+		}
+		if len(missing) > 0 {
+			return fmt.Errorf("tests not found in %s: %s", k.pkg, strings.Join(missing, ", "))
+		}
+	}
+	return nil
 }
 
 const (
@@ -427,8 +501,12 @@ func runFor(ctx context.Context, t Target, share time.Duration, b Budget) (Resul
 			Condition: b.Conditions[ci],
 			Timeout:   max(2*share, time.Minute), // a hung test should not run forever
 		})
+		if ctx.Err() != nil {
+			// Drop this round: the test killed mid-run may show as a failure it never had.
+			return total, ctx.Err()
+		}
 		if err != nil {
-			return Result{}, err
+			return total, err // keep the runs that finished
 		}
 		perRun[ci] = max(time.Since(roundStart)/time.Duration(count), time.Microsecond)
 		runs[ci] += count

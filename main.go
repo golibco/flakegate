@@ -39,7 +39,8 @@ func main() {
 	os.Exit(run(ctx, os.Args[1:], os.Stdout, os.Stderr))
 }
 
-// run returns the exit code: 0 all stable, 1 a test failed at least once, 2 usage or run error.
+// run returns the exit code: 0 all stable, 1 a test failed at least once, 2 usage
+// or run error, including a test it could not finish running.
 func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if len(args) > 0 && args[0] == "stress" {
 		return runStress(ctx, args[1:], stdout, stderr)
@@ -122,7 +123,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 			Total: *budget, MaxRuns: *maxRuns, Conditions: conditions(*race, *stress),
 		})
 	}
-	if err != nil {
+	if err != nil && len(results) == 0 {
 		fmt.Fprintln(stderr, "flakegate:", err)
 		return 2
 	}
@@ -131,18 +132,26 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	tw := tabwriter.NewWriter(stdout, 0, 0, 2, ' ', 0)
 	for _, r := range results {
 		fmt.Fprintf(tw, "%s\t%s\t%d/%d failed\t%s\t%s\n", r.Pkg, r.Name, r.Fails, r.Runs(), r.Status(), verdict(r))
-		if r.Fails > 0 {
+		if r.Fails > 0 && code == 0 {
 			code = 1
+		}
+		if r.Err != "" {
+			code = 2
 		}
 	}
 	tw.Flush()
 	for _, r := range results {
-		if r.Fails > 0 {
+		if r.Fails > 0 || r.Err != "" {
 			printDetails(stdout, r)
 		}
 	}
 	md.Results, md.Elapsed = results, time.Since(start)
 	fmt.Fprintf(stdout, "\n%s in %s\n", plural(len(results), "test"), md.Elapsed.Round(100*time.Millisecond))
+	if err != nil { // stopped early, e.g. cancelled: the results above are partial
+		md.Stopped = fmt.Sprintf("stopped early after %d of %s: %v", len(results), plural(len(targets), "test"), err)
+		fmt.Fprintln(stderr, "flakegate:", md.Stopped)
+		code = 2
+	}
 	if !writeMD() {
 		return 2
 	}
@@ -196,6 +205,12 @@ func conditions(race, stress bool) []runner.Condition {
 // printDetails explains a failing test: where it fails, what it printed, and how to replay it.
 func printDetails(w io.Writer, r runner.Result) {
 	fmt.Fprintf(w, "\n%s %s\n", r.Name, r.Status())
+	if r.Err != "" {
+		fmt.Fprintln(w, "  could not finish running it:")
+		for _, l := range strings.Split(strings.TrimSpace(r.Err), "\n") {
+			fmt.Fprintf(w, "    %s\n", l)
+		}
+	}
 	if d, ok := diagnose.Explain(r); ok {
 		fmt.Fprintf(w, "  likely cause: %s\n", d)
 		fmt.Fprintf(w, "  what to check: %s\n", d.Advice)
@@ -231,8 +246,14 @@ func runCount(ctx context.Context, targets []runner.Target, count int, cond runn
 	var results []runner.Result
 	for _, p := range order {
 		rs, err := runner.Run(ctx, runner.Options{Pkg: p, Tests: byPkg[p], Count: count, Condition: cond})
-		if err != nil {
-			return nil, err
+		if ctx.Err() != nil {
+			return results, ctx.Err()
+		}
+		if err != nil { // record it on this package's tests and go on with the others
+			rs = nil
+			for _, name := range byPkg[p] {
+				rs = append(rs, runner.Result{Pkg: p, Name: name, Err: err.Error()})
+			}
 		}
 		results = append(results, rs...)
 	}
@@ -246,6 +267,12 @@ func verdict(r runner.Result) string {
 		return "data race found by -race"
 	}
 	switch r.Status() {
+	case "error":
+		msg, _, _ := strings.Cut(r.Err, "\n")
+		if r.Runs() == 0 {
+			return "could not run it: " + msg
+		}
+		return fmt.Sprintf("could not finish running it after %d runs: %s", r.Runs(), msg)
 	case "skipped":
 		return "skipped itself every run, so not checked"
 	case "stable":
