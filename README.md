@@ -17,10 +17,12 @@ ones are flaky.
    picks every test that uses that code, even through other functions or
    packages. Tests your change doesn't touch are skipped.
 2. **Runs them many times** within a time budget (1 minute by default). Fast
-   tests get hundreds of runs, slow ones fewer.
+   tests get hundreds of runs, slow ones fewer. It switches between one CPU,
+   all CPUs, and all CPUs kept busy, because a busy machine brings out timing
+   bugs much sooner.
 3. **Reports the result.** A test that never failed gets an honest bound, like
-   "fails <0.3% of runs". A flaky test gets its error message and a command
-   to reproduce it.
+   "fails <0.3% of runs". A flaky test gets its likely cause, its error
+   message and a command to reproduce it.
 
 ## Install
 
@@ -43,6 +45,8 @@ flakegate
 ./orders  TestCheckout  4/1000 failed  flaky  fails about 0.40% of runs
 
 TestCheckout flaky
+  likely cause: async wait: the failure is a timeout ("timed out")
+  what to check: the test waits a fixed time for work done elsewhere; wait for a signal (channel, WaitGroup) or poll with a longer deadline
   first failure:
     orders_test.go:7: checkout timed out
   reproduce: go test -run '^(TestCheckout)$' -count=398 -shuffle=1796527201769079000 -cpu=10 ./orders
@@ -100,6 +104,22 @@ The comment looks like this:
 > | `TestCheckout` | `./orders` | uses changed worker.Timeout | 4/1000 | **flaky: fails about 0.40% of runs** |
 >
 > Each flaky test also gets its error message and a command to reproduce it.
+
+## Based on research
+
+flakegate puts ideas from studies of flaky tests into one Go tool:
+
+- Likely causes follow the root causes found most often in
+  [An Empirical Analysis of Flaky Tests](https://huang.isis.vanderbilt.edu/cs8395/paper/flakytest.pdf)
+  (Luo et al., FSE 2014) and the failure vocabulary in
+  [What is the Vocabulary of Flaky Tests?](https://ar5iv.labs.arxiv.org/html/2103.12670)
+  (Pinto et al., MSR 2020).
+- Keeping the CPUs busy to expose timing bugs comes from
+  [Shake It! Detecting Flaky Tests Caused by Concurrency with Shaker](https://cin.ufpe.br/~damorim/publications/Silva_ETAL_ICSME20.pdf)
+  (Silva et al., ICSME 2020).
+- How many runs it takes to trust a pass is discussed in
+  [An Empirical Study of Flaky Tests in Python](https://arxiv.org/pdf/2101.09077)
+  (Gruber et al., ICST 2021).
 
 ## License
 

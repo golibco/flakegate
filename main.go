@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/golibco/flakegate/internal/changes"
+	"github.com/golibco/flakegate/internal/diagnose"
 	"github.com/golibco/flakegate/internal/runner"
 )
 
@@ -43,6 +44,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	maxRuns := fs.Int("max-runs", 1000, "most runs per test within the budget")
 	count := fs.Int("count", 0, "run each test exactly this many times instead of using -budget")
 	race := fs.Bool("race", false, "also run under the race detector (slower; needs cgo)")
+	stress := fs.Bool("stress", true, "also run while every CPU is kept busy, to expose timing bugs")
 	markdown := fs.String("markdown", "", "also write the report as Markdown to this file, e.g. for a PR comment")
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -108,7 +110,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		results, err = runCount(ctx, targets, *count, runner.Condition{Race: *race})
 	} else {
 		results, err = runner.RunBudget(ctx, targets, runner.Budget{
-			Total: *budget, MaxRuns: *maxRuns, Conditions: conditions(*race),
+			Total: *budget, MaxRuns: *maxRuns, Conditions: conditions(*race, *stress),
 		})
 	}
 	if err != nil {
@@ -140,12 +142,15 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 
 // conditions are the settings budget runs rotate through: one CPU, which
 // serializes goroutines, and all CPUs, which runs them in parallel; optionally
-// all CPUs under the race detector.
-func conditions(race bool) []runner.Condition {
+// all CPUs while every CPU is kept busy, and all CPUs under the race detector.
+func conditions(race, stress bool) []runner.Condition {
 	n := runtime.NumCPU()
 	cs := []runner.Condition{{CPU: 1}}
 	if n > 1 {
 		cs = append(cs, runner.Condition{CPU: n})
+	}
+	if stress {
+		cs = append(cs, runner.Condition{CPU: n, Stress: true})
 	}
 	if race {
 		cs = append(cs, runner.Condition{CPU: n, Race: true})
@@ -156,8 +161,9 @@ func conditions(race bool) []runner.Condition {
 // printDetails explains a failing test: where it fails, what it printed, and how to replay it.
 func printDetails(w io.Writer, r runner.Result) {
 	fmt.Fprintf(w, "\n%s %s\n", r.Name, r.Status())
-	if r.Race {
-		fmt.Fprintln(w, "  data race detected")
+	if d, ok := diagnose.Explain(r); ok {
+		fmt.Fprintf(w, "  likely cause: %s\n", d)
+		fmt.Fprintf(w, "  what to check: %s\n", d.Advice)
 	}
 	if len(r.Tallies) > 1 {
 		parts := make([]string, len(r.Tallies))

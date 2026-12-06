@@ -11,14 +11,18 @@ import (
 	"math"
 	"os/exec"
 	"regexp"
+	"runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 )
 
 // Condition is a setting tests are run under to expose different kinds of flakiness.
 type Condition struct {
-	CPU  int  // GOMAXPROCS for the run (go test -cpu); 0 means the default
-	Race bool // run under the race detector
+	CPU    int  // GOMAXPROCS for the run (go test -cpu); 0 means the default
+	Race   bool // run under the race detector
+	Stress bool // keep every CPU busy while the test runs, so timing bugs show up (as in Shaker, ICSME 2020)
 }
 
 func (c Condition) String() string {
@@ -28,6 +32,9 @@ func (c Condition) String() string {
 	}
 	if c.Race {
 		s += ",race"
+	}
+	if c.Stress {
+		s += ",stress"
 	}
 	return s
 }
@@ -165,7 +172,14 @@ func Run(ctx context.Context, opts Options) ([]Result, error) {
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
+	var stopStress func()
+	if opts.Condition.Stress {
+		stopStress = stress(runtime.NumCPU())
+	}
 	runErr := cmd.Run() // exits non-zero whenever a test fails, so judge by the events
+	if stopStress != nil {
+		stopStress()
+	}
 
 	byName := make(map[string]*Result, len(opts.Tests))
 	current := map[string][]string{} // output of each test's run in progress
@@ -264,7 +278,39 @@ func repro(name string, opts Options, pkg, seed string) string {
 		parts = append(parts, "-shuffle="+seed)
 	}
 	parts = append(parts, opts.Condition.args()...)
-	return strings.Join(append(parts, pkg), " ")
+	cmd := strings.Join(append(parts, pkg), " ")
+	if opts.Condition.Stress {
+		cmd += "  # while every CPU is busy"
+	}
+	return cmd
+}
+
+// stressSink keeps the compiler from optimizing the stress loops away.
+var stressSink atomic.Int64
+
+// stress keeps n CPUs busy until the returned func is called. The busy loops
+// compete with the test process for CPU time, delaying its goroutines and
+// timers the way a loaded CI machine does.
+func stress(n int) (stop func()) {
+	var done atomic.Bool
+	var wg sync.WaitGroup
+	for range n {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			x := int64(0)
+			for !done.Load() {
+				for j := range int64(100_000) {
+					x += j ^ x
+				}
+			}
+			stressSink.Add(x)
+		}()
+	}
+	return func() {
+		done.Store(true)
+		wg.Wait()
+	}
 }
 
 // RunPattern builds a -run regexp that matches exactly the given top-level tests.
@@ -343,7 +389,7 @@ const (
 func runFor(ctx context.Context, t Target, share time.Duration, b Budget) (Result, error) {
 	total := Result{Pkg: t.Pkg, Name: t.Test}
 	n := len(b.Conditions)
-	capPer := (b.MaxRuns + n - 1) / n  // runs allowed per condition
+	capPer := max(b.MaxRuns/n, 1)      // runs allowed per condition, so the total stays within MaxRuns
 	perRun := make([]time.Duration, n) // measured time per run under each condition; 0 = not yet
 	runs := make([]int, n)
 	start := time.Now()

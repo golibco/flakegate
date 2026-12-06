@@ -1,0 +1,143 @@
+// Package diagnose names the likely cause of a flaky test from how it failed.
+//
+// The categories follow the root causes most often found in studies of flaky
+// tests (Luo et al., "An Empirical Analysis of Flaky Tests", FSE 2014): async
+// wait, concurrency, and test order dependence, plus network and resource
+// problems. The evidence is what flakegate already collects: whether the race
+// detector fired, the words in the failure output (Pinto et al., "What is the
+// Vocabulary of Flaky Tests?", MSR 2020), and which run conditions it fails under.
+package diagnose
+
+import (
+	"fmt"
+	"regexp"
+	"strings"
+
+	"github.com/golibco/flakegate/internal/runner"
+)
+
+// Diagnosis is a likely cause and the evidence for it.
+type Diagnosis struct {
+	Cause    string   // short name, e.g. "async wait"
+	Advice   string   // what to look at
+	Evidence []string // why flakegate thinks so
+}
+
+func (d Diagnosis) String() string {
+	if len(d.Evidence) == 0 {
+		return d.Cause
+	}
+	return d.Cause + ": " + strings.Join(d.Evidence, "; ")
+}
+
+var (
+	timeoutWords = regexp.MustCompile(`(?i)time(d)?[ -]?out|deadline exceeded|did not (finish|complete|return)|within \d+ ?(ns|µs|us|ms|s|m)\b|took too long|waited`)
+	networkWords = regexp.MustCompile(`(?i)connection refused|address already in use|no such host|connection reset|broken pipe|network is unreachable|dial (tcp|udp)`)
+	orderWords   = regexp.MustCompile(`(?i)already exists|duplicate|not found|unexpected count|expected \d+ (rows|items|entries)`)
+)
+
+// Explain returns the likely cause of r's failures, or false if r never failed.
+func Explain(r runner.Result) (Diagnosis, bool) {
+	if r.Fails == 0 {
+		return Diagnosis{}, false
+	}
+	text := strings.Join(r.FirstFailure, "\n")
+	var cond []string // what the run conditions show
+	parallelOnly, serialOnly, worseUnderStress := compare(r.Tallies)
+	if parallelOnly != "" {
+		cond = append(cond, parallelOnly)
+	}
+	if serialOnly != "" {
+		cond = append(cond, serialOnly)
+	}
+	if worseUnderStress != "" {
+		cond = append(cond, worseUnderStress)
+	}
+
+	switch {
+	case r.Race:
+		return Diagnosis{
+			Cause:    "data race",
+			Advice:   "two goroutines use the same variable without synchronization; the race report shows both stacks",
+			Evidence: append([]string{"the race detector reported a race"}, cond...),
+		}, true
+	case networkWords.MatchString(text):
+		return Diagnosis{
+			Cause:    "network or port",
+			Advice:   "use a port chosen by the OS (\":0\") or an in-memory listener instead of a fixed port or a real service",
+			Evidence: append([]string{"the failure mentions " + quote(networkWords.FindString(text))}, cond...),
+		}, true
+	case timeoutWords.MatchString(text):
+		return Diagnosis{
+			Cause:    "async wait",
+			Advice:   "the test waits a fixed time for work done elsewhere; wait for a signal (channel, WaitGroup) or poll with a longer deadline",
+			Evidence: append([]string{"the failure is a timeout (" + quote(timeoutWords.FindString(text)) + ")"}, cond...),
+		}, true
+	case parallelOnly != "" || serialOnly != "":
+		return Diagnosis{
+			Cause:    "concurrency",
+			Advice:   "the result depends on how goroutines are scheduled; look for unsynchronized ordering between goroutines",
+			Evidence: cond,
+		}, true
+	case worseUnderStress != "":
+		return Diagnosis{
+			Cause:    "timing",
+			Advice:   "the test is sensitive to how fast the machine is; look for sleeps, timers and fixed deadlines",
+			Evidence: cond,
+		}, true
+	case orderWords.MatchString(text):
+		return Diagnosis{
+			Cause:    "shared state or test order",
+			Advice:   "the test may depend on state left by another test; reset shared state in the test or with t.Cleanup",
+			Evidence: []string{"the failure mentions " + quote(orderWords.FindString(text))},
+		}, true
+	}
+	return Diagnosis{
+		Cause:    "unknown",
+		Advice:   "no known pattern matched; look for randomness, the current time, map iteration order or shared state",
+		Evidence: []string{"fails about equally under every condition"},
+	}, true
+}
+
+// minRuns is the fewest runs under a condition before its 0 failures count as evidence.
+const minRuns = 20
+
+// compare looks for failures concentrated in some conditions: only with many
+// CPUs, only with one CPU, or more under CPU stress.
+func compare(tallies []runner.Tally) (parallelOnly, serialOnly, worseUnderStress string) {
+	var one, many, calm, stressed runner.Tally
+	for _, t := range tallies {
+		if t.Race {
+			continue // race runs are slow and few; compare the others
+		}
+		if t.CPU == 1 {
+			one.Passes += t.Passes
+			one.Fails += t.Fails
+		} else {
+			many.Passes += t.Passes
+			many.Fails += t.Fails
+		}
+		if t.Stress {
+			stressed.Passes += t.Passes
+			stressed.Fails += t.Fails
+		} else {
+			calm.Passes += t.Passes
+			calm.Fails += t.Fails
+		}
+	}
+	runs := func(t runner.Tally) int { return t.Passes + t.Fails }
+	rate := func(t runner.Tally) float64 { return float64(t.Fails) / float64(max(runs(t), 1)) }
+
+	if many.Fails >= 2 && one.Fails == 0 && runs(one) >= minRuns {
+		parallelOnly = fmt.Sprintf("fails only with several CPUs (%d/%d) and never with one (0/%d)", many.Fails, runs(many), runs(one))
+	}
+	if one.Fails >= 2 && many.Fails == 0 && runs(many) >= minRuns {
+		serialOnly = fmt.Sprintf("fails only with one CPU (%d/%d) and never with several (0/%d)", one.Fails, runs(one), runs(many))
+	}
+	if stressed.Fails >= 2 && runs(calm) >= minRuns && rate(stressed) >= 3*rate(calm) {
+		worseUnderStress = fmt.Sprintf("fails more while the CPUs are busy (%d/%d vs %d/%d)", stressed.Fails, runs(stressed), calm.Fails, runs(calm))
+	}
+	return parallelOnly, serialOnly, worseUnderStress
+}
+
+func quote(s string) string { return `"` + strings.TrimSpace(s) + `"` }

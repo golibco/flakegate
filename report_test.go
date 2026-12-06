@@ -35,10 +35,11 @@ func TestMarkdownReport(t *testing.T) {
 	for _, want := range []string{
 		mdMarker,
 		"### Flake check: 1 of 2 tests failed at least once",
-		"| `TestCheckout` | `./orders` | uses changed worker.Timeout | 10/50 | **flaky: fails about 20% of runs** |",
+		"| `TestCheckout` | `./orders` | uses changed worker.Timeout | 10/50 | **flaky: fails about 20% of runs**, likely async wait |",
 		"| `TestStable` | `./orders` | changed | 0/200 | stable: fails <1.5% of runs (95% confidence) |",
 		"By condition: cpu=1: 0/25 failed · cpu=8: 10/25 failed",
 		"orders_test.go:12: checkout timed out",
+		"**Likely cause: async wait.** The failure is a timeout (\"timed out\")",
 		"go test -run '^(TestCheckout)$' -count=25 -shuffle=42 -cpu=8 ./orders",
 		"budget 2m0s, took 1m30s, tests affected since `origin/main`",
 	} {

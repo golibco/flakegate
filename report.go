@@ -5,6 +5,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/golibco/flakegate/internal/diagnose"
 	"github.com/golibco/flakegate/internal/runner"
 )
 
@@ -53,6 +54,9 @@ func (m mdReport) String() string {
 		result := r.Status() + ": " + verdict(r)
 		if r.Fails > 0 {
 			result = "**" + result + "**"
+			if d, ok := diagnose.Explain(r); ok && d.Cause != "unknown" {
+				result += ", likely " + d.Cause
+			}
 		}
 		cells := []string{"`" + r.Name + "`", "`" + r.Pkg + "`"}
 		if withWhy {
@@ -67,8 +71,13 @@ func (m mdReport) String() string {
 			continue
 		}
 		fmt.Fprintf(&b, "\n<details><summary><code>%s</code> %s: details and reproduce command</summary>\n\n", r.Name, r.Status())
-		if r.Race {
-			b.WriteString("The race detector reported a data race.\n\n")
+		if d, ok := diagnose.Explain(r); ok {
+			ev := cell(strings.Join(d.Evidence, "; "))
+			if ev != "" {
+				ev = strings.ToUpper(ev[:1]) + ev[1:] + "."
+			}
+			b.WriteString("**Likely cause: " + d.Cause + ".** " + ev + "\n\n")
+			b.WriteString("What to check: " + d.Advice + ".\n\n")
 		}
 		if len(r.Tallies) > 1 {
 			parts := make([]string, len(r.Tallies))
