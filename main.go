@@ -1,10 +1,11 @@
 // Command flakegate reruns Go tests many times and reports which ones are flaky.
 //
-// With no -test flag it reruns the tests affected by the current branch:
+// With no -test flag it reruns the tests affected by the current branch,
+// spending a time budget across them:
 //
-//	flakegate -base main -count 50
+//	flakegate -base main -budget 2m
 //
-// Or name the tests yourself:
+// Or name the tests yourself, and run each a fixed number of times:
 //
 //	flakegate -pkg ./internal/runner/testdata/flaky -test TestFoo,TestStable -count 50
 package main
@@ -18,6 +19,7 @@ import (
 	"os/signal"
 	"strings"
 	"text/tabwriter"
+	"time"
 
 	"github.com/golibco/flakegate/internal/changes"
 	"github.com/golibco/flakegate/internal/runner"
@@ -29,13 +31,6 @@ func main() {
 	os.Exit(run(ctx, os.Args[1:], os.Stdout, os.Stderr))
 }
 
-// job is one go test invocation: some tests in one package.
-type job struct {
-	dir   string // working directory; empty means the current one
-	pkg   string
-	tests []string
-}
-
 // run returns the exit code: 0 all stable, 1 a test failed at least once, 2 usage or run error.
 func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("flakegate", flag.ContinueOnError)
@@ -43,8 +38,14 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	base := fs.String("base", "main", "git ref to compare against; tests affected since its merge base are rerun")
 	pkg := fs.String("pkg", ".", "package to test (with -test)")
 	tests := fs.String("test", "", "comma-separated test names to rerun instead of finding changed tests")
-	count := fs.Int("count", 20, "how many times to run each test")
+	budget := fs.Duration("budget", time.Minute, "total time to spend rerunning tests")
+	maxRuns := fs.Int("max-runs", 1000, "most runs per test within the budget")
+	count := fs.Int("count", 0, "run each test exactly this many times instead of using -budget")
 	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if *count < 0 || *budget <= 0 || *maxRuns < 1 {
+		fmt.Fprintln(stderr, "flakegate: -count must be at least 0, -budget positive and -max-runs at least 1")
 		return 2
 	}
 
@@ -55,9 +56,11 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		}
 	}
 
-	var jobs []job
+	var targets []runner.Target
 	if len(names) > 0 {
-		jobs = []job{{pkg: *pkg, tests: names}}
+		for _, n := range names {
+			targets = append(targets, runner.Target{Pkg: *pkg, Test: n})
+		}
 	} else {
 		found, err := changes.Find(ctx, ".", *base)
 		if err != nil {
@@ -68,43 +71,90 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stdout, "no affected tests since %s\n", *base)
 			return 0
 		}
-		noun := "tests"
-		if len(found) == 1 {
-			noun = "test"
-		}
-		fmt.Fprintf(stdout, "%d %s affected since %s:\n", len(found), noun, *base)
+		fmt.Fprintf(stdout, "%s affected since %s:\n", plural(len(found), "test"), *base)
 		tw := tabwriter.NewWriter(stdout, 0, 0, 2, ' ', 0)
-		index := map[string]int{}
 		for _, t := range found {
 			fmt.Fprintf(tw, "  %s\t%s\t%s\n", t.Pkg, t.Name, t.Reason)
-			i, ok := index[t.Pkg]
-			if !ok {
-				i = len(jobs)
-				index[t.Pkg] = i
-				jobs = append(jobs, job{pkg: t.Pkg})
-			}
-			jobs[i].tests = append(jobs[i].tests, t.Name)
+			targets = append(targets, runner.Target{Pkg: t.Pkg, Test: t.Name})
 		}
 		tw.Flush()
 		fmt.Fprintln(stdout)
 	}
 
+	start := time.Now()
+	var results []runner.Result
+	var err error
+	if *count > 0 {
+		results, err = runCount(ctx, targets, *count)
+	} else {
+		results, err = runner.RunBudget(ctx, targets, *budget, *maxRuns)
+	}
+	if err != nil {
+		fmt.Fprintln(stderr, "flakegate:", err)
+		return 2
+	}
+
 	code := 0
 	tw := tabwriter.NewWriter(stdout, 0, 0, 2, ' ', 0)
-	defer tw.Flush()
-	for _, j := range jobs {
-		results, err := runner.Run(ctx, runner.Options{Pkg: j.pkg, Tests: j.tests, Count: *count, Dir: j.dir})
-		if err != nil {
-			tw.Flush()
-			fmt.Fprintln(stderr, "flakegate:", err)
-			return 2
-		}
-		for _, r := range results {
-			fmt.Fprintf(tw, "%s\t%s\t%d/%d failed\t%s\n", j.pkg, r.Name, r.Fails, r.Runs(), r.Status())
-			if r.Fails > 0 {
-				code = 1
-			}
+	for _, r := range results {
+		fmt.Fprintf(tw, "%s\t%s\t%d/%d failed\t%s\t%s\n", r.Pkg, r.Name, r.Fails, r.Runs(), r.Status(), verdict(r))
+		if r.Fails > 0 {
+			code = 1
 		}
 	}
+	tw.Flush()
+	fmt.Fprintf(stdout, "\n%s in %s\n", plural(len(results), "test"), time.Since(start).Round(100*time.Millisecond))
 	return code
+}
+
+// runCount runs each package's targets in one go test call, count times each.
+func runCount(ctx context.Context, targets []runner.Target, count int) ([]runner.Result, error) {
+	var order []string
+	byPkg := map[string][]string{}
+	for _, t := range targets {
+		if _, ok := byPkg[t.Pkg]; !ok {
+			order = append(order, t.Pkg)
+		}
+		byPkg[t.Pkg] = append(byPkg[t.Pkg], t.Test)
+	}
+	var results []runner.Result
+	for _, p := range order {
+		rs, err := runner.Run(ctx, runner.Options{Pkg: p, Tests: byPkg[p], Count: count})
+		if err != nil {
+			return nil, err
+		}
+		results = append(results, rs...)
+	}
+	return results, nil
+}
+
+// verdict says what the runs show about how often the test fails.
+func verdict(r runner.Result) string {
+	switch r.Status() {
+	case "stable":
+		return "fails <" + percent(r.MaxFailRate()) + " of runs (95% confidence)"
+	case "flaky":
+		return "fails about " + percent(r.FailRate()) + " of runs"
+	default:
+		return "fails every run"
+	}
+}
+
+func percent(p float64) string {
+	v := 100 * p
+	switch {
+	case v >= 10:
+		return fmt.Sprintf("%.0f%%", v)
+	case v >= 1:
+		return fmt.Sprintf("%.1f%%", v)
+	default:
+		return fmt.Sprintf("%.2f%%", v)
+	}
+}
+
+func plural(n int, noun string) string {
+	if n == 1 {
+		return "1 " + noun
+	}
+	return fmt.Sprintf("%d %ss", n, noun)
 }

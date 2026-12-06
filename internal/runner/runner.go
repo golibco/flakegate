@@ -8,21 +8,25 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os/exec"
 	"regexp"
 	"strings"
+	"time"
 )
 
 // Options says which tests to rerun and how many times.
 type Options struct {
-	Pkg   string   // package to test, e.g. "./pkg/orders"
-	Tests []string // top-level test names, e.g. "TestFoo"
-	Count int      // runs per test
-	Dir   string   // working directory for go test; empty means the current one
+	Pkg     string        // package to test, e.g. "./pkg/orders"
+	Tests   []string      // top-level test names, e.g. "TestFoo"
+	Count   int           // runs per test
+	Dir     string        // working directory for go test; empty means the current one
+	Timeout time.Duration // go test -timeout for the whole invocation; 0 means go's default (10m)
 }
 
 // Result is the outcome of all runs of one test.
 type Result struct {
+	Pkg    string
 	Name   string
 	Passes int
 	Fails  int
@@ -41,6 +45,24 @@ func (r Result) Status() string {
 	default:
 		return "flaky"
 	}
+}
+
+// FailRate is the share of runs that failed.
+func (r Result) FailRate() float64 {
+	if r.Runs() == 0 {
+		return 0
+	}
+	return float64(r.Fails) / float64(r.Runs())
+}
+
+// MaxFailRate is, for a test that never failed, the highest failure rate still
+// consistent with that at 95% confidence: the p where (1-p)^runs = 0.05.
+// About 3/runs; 0 failures in 200 runs gives 1.5%.
+func (r Result) MaxFailRate() float64 {
+	if r.Runs() == 0 {
+		return 1
+	}
+	return 1 - math.Pow(0.05, 1/float64(r.Runs()))
 }
 
 // event is one line of `go test -json` output.
@@ -63,11 +85,14 @@ func Run(ctx context.Context, opts Options) ([]Result, error) {
 		pkg = "."
 	}
 
-	cmd := exec.CommandContext(ctx, "go", "test", "-json",
+	args := []string{"test", "-json",
 		"-run", RunPattern(opts.Tests),
 		fmt.Sprintf("-count=%d", opts.Count),
-		"-shuffle=on",
-		pkg)
+		"-shuffle=on"}
+	if opts.Timeout > 0 {
+		args = append(args, "-timeout="+opts.Timeout.String())
+	}
+	cmd := exec.CommandContext(ctx, "go", append(args, pkg)...)
 	cmd.Dir = opts.Dir
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
@@ -76,7 +101,7 @@ func Run(ctx context.Context, opts Options) ([]Result, error) {
 
 	byName := make(map[string]*Result, len(opts.Tests))
 	for _, name := range opts.Tests {
-		byName[name] = &Result{Name: name}
+		byName[name] = &Result{Pkg: pkg, Name: name}
 	}
 	sc := bufio.NewScanner(&stdout)
 	sc.Buffer(make([]byte, 0, 64*1024), 10*1024*1024)
@@ -139,4 +164,72 @@ func buildOutput(out []byte) string {
 		}
 	}
 	return b.String()
+}
+
+// Target is one test in one package.
+type Target struct {
+	Dir  string // working directory for go test; empty means the current one
+	Pkg  string
+	Test string
+}
+
+// RunBudget spends about budget rerunning the targets, one at a time. Each gets
+// an equal share of the time left when its turn comes, so time one test does
+// not use (it is fast, or failed early) goes to the tests after it. Within its
+// share a test runs in rounds sized from the time per run measured so far, so
+// fast tests get many runs and slow ones few, up to maxRuns each.
+func RunBudget(ctx context.Context, targets []Target, budget time.Duration, maxRuns int) ([]Result, error) {
+	if budget <= 0 {
+		return nil, fmt.Errorf("budget must be positive, got %v", budget)
+	}
+	if maxRuns < 1 {
+		return nil, fmt.Errorf("max runs must be at least 1, got %d", maxRuns)
+	}
+	deadline := time.Now().Add(budget)
+	results := make([]Result, 0, len(targets))
+	for i, t := range targets {
+		share := time.Until(deadline) / time.Duration(len(targets)-i)
+		r, err := runFor(ctx, t, share, maxRuns)
+		if err != nil {
+			return nil, err
+		}
+		results = append(results, r)
+	}
+	return results, nil
+}
+
+// stopAfterFails ends a test that has failed this many times and never passed: it is failing, not flaky.
+const stopAfterFails = 3
+
+func runFor(ctx context.Context, t Target, share time.Duration, maxRuns int) (Result, error) {
+	total := Result{Pkg: t.Pkg, Name: t.Test}
+	start := time.Now()
+	count := 1 // the first round also measures compile time, so its estimate errs long
+	for {
+		roundStart := time.Now()
+		rs, err := Run(ctx, Options{
+			Dir: t.Dir, Pkg: t.Pkg, Tests: []string{t.Test}, Count: count,
+			Timeout: max(2*share, time.Minute), // a hung test should not run forever
+		})
+		if err != nil {
+			return Result{}, err
+		}
+		total.Passes += rs[0].Passes
+		total.Fails += rs[0].Fails
+
+		switch {
+		case total.Fails > 0 && total.Passes > 0: // flaky: known, no need to spend more
+			return total, nil
+		case total.Fails >= stopAfterFails && total.Passes == 0:
+			return total, nil
+		case total.Runs() >= maxRuns:
+			return total, nil
+		}
+		perRun := time.Since(roundStart) / time.Duration(count)
+		left := share - time.Since(start)
+		if perRun <= 0 || left < perRun {
+			return total, nil
+		}
+		count = min(int(left/perRun), maxRuns-total.Runs())
+	}
 }
