@@ -65,7 +65,7 @@ Common options:
 | `-budget 2m` | How long to spend running tests |
 | `-race` | Also run with Go's race detector |
 | `-leaks=false` | Don't report goroutines tests leave running |
-| `-test TestA,TestB -pkg ./orders` | Check these tests instead of finding them |
+| `-test TestA,TestB -pkg ./orders` | Check these tests instead of finding them. A subtest is `TestA/case` |
 
 Run `flakegate -h` for all options.
 

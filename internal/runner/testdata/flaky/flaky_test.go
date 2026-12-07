@@ -45,3 +45,16 @@ func TestRace(t *testing.T) {
 func TestSkip(t *testing.T) {
 	t.Skip("needs INTEG_TESTS")
 }
+
+// TestTable has a flaky subtest and a stable one, like a table test or a
+// suite run as subtests of one top-level test.
+func TestTable(t *testing.T) {
+	t.Run("flaky", func(t *testing.T) {
+		if rand.IntN(4) == 0 {
+			t.Fatal("unlucky draw")
+		}
+	})
+	t.Run("stable", func(t *testing.T) {
+		t.Run("inner", func(t *testing.T) {})
+	})
+}
