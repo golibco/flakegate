@@ -224,11 +224,11 @@ func (o Order) runOnce(ctx context.Context, dir, pkg string, tests []string, see
 		case ev.Action == "run" && ev.Test == top:
 			run.order = append(run.order, top)
 			current[top] = nil
-		case ev.Action == "output" && keepLine(ev.Output) && len(current[top]) < maxFailureLines:
-			current[top] = append(current[top], strings.TrimRight(ev.Output, "\n"))
+		case ev.Action == "output" && keepLine(ev.Output):
+			current[top] = capture(current[top], strings.TrimRight(ev.Output, "\n"))
 		case ev.Action == "fail" && ev.Test == top:
 			run.failed = append(run.failed, top)
-			run.output[top] = current[top]
+			run.output[top] = failureLines(current[top], maxFailureLines)
 		}
 	}
 	if ctx.Err() != nil {
