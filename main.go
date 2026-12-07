@@ -120,14 +120,17 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		defer leakCheck.Close()
 	}
 
+	bins := runner.NewBinaries()
+	defer bins.Close()
+
 	start := time.Now()
 	var results []runner.Result
 	var err error
 	if *count > 0 {
-		results, err = runCount(ctx, targets, *count, runner.Condition{Race: *race}, leakCheck)
+		results, err = runCount(ctx, targets, *count, runner.Condition{Race: *race}, leakCheck, bins)
 	} else {
 		results, err = runner.RunBudget(ctx, targets, runner.Budget{
-			Total: *budget, MaxRuns: *maxRuns, Conditions: conditions(*race, *stress), Leaks: leakCheck,
+			Total: *budget, MaxRuns: *maxRuns, Conditions: conditions(*race, *stress), Leaks: leakCheck, Binaries: bins,
 		})
 	}
 	if err != nil && len(results) == 0 {
@@ -252,7 +255,7 @@ func printDetails(w io.Writer, r runner.Result) {
 }
 
 // runCount runs each package's targets in one go test call, count times each.
-func runCount(ctx context.Context, targets []runner.Target, count int, cond runner.Condition, leaks *runner.LeakCheck) ([]runner.Result, error) {
+func runCount(ctx context.Context, targets []runner.Target, count int, cond runner.Condition, leaks *runner.LeakCheck, bins *runner.Binaries) ([]runner.Result, error) {
 	var order []string
 	byPkg := map[string][]string{}
 	for _, t := range targets {
@@ -263,7 +266,7 @@ func runCount(ctx context.Context, targets []runner.Target, count int, cond runn
 	}
 	var results []runner.Result
 	for _, p := range order {
-		rs, err := runner.Run(ctx, runner.Options{Pkg: p, Tests: byPkg[p], Count: count, Condition: cond, Leaks: leaks})
+		rs, err := runner.Run(ctx, runner.Options{Pkg: p, Tests: byPkg[p], Count: count, Condition: cond, Leaks: leaks, Binaries: bins})
 		if ctx.Err() != nil {
 			return results, ctx.Err()
 		}

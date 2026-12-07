@@ -61,6 +61,7 @@ type Options struct {
 	Timeout   time.Duration // go test -timeout for the whole invocation; 0 means go's default (10m)
 	Condition Condition
 	Leaks     *LeakCheck // report goroutines the tests leave running; nil means do not check
+	Binaries  *Binaries  // build the test binary once and reuse it; nil means a go test call each run
 }
 
 // Tally counts the runs of a test under one condition.
@@ -194,16 +195,27 @@ func Run(ctx context.Context, opts Options) ([]Result, error) {
 	if opts.Timeout > 0 {
 		args = append(args, "-timeout="+opts.Timeout.String())
 	}
-	var leakSkip string
+	var leakSkip, overlay string
 	if opts.Leaks != nil {
 		if s := opts.Leaks.setup(ctx, opts.Dir, pkg); s.overlay != "" {
+			overlay = s.overlay
 			args = append(args, "-overlay="+s.overlay)
 		} else {
 			leakSkip = s.skip
 		}
 	}
-	cmd := exec.CommandContext(ctx, "go", append(args, pkg)...)
-	cmd.Dir = opts.Dir
+	var cmd *exec.Cmd
+	if opts.Binaries != nil {
+		bin, test2json, err := opts.Binaries.get(ctx, opts.Dir, pkg, overlay, opts.Condition.Race)
+		if err != nil {
+			return nil, err
+		}
+		cmd = exec.CommandContext(ctx, test2json, append([]string{"-t", bin.path}, binaryArgs(opts)...)...)
+		cmd.Dir = bin.pkgDir // where go test runs it, so tests find their testdata
+	} else {
+		cmd = exec.CommandContext(ctx, "go", append(args, pkg)...)
+		cmd.Dir = opts.Dir
+	}
 	if opts.Leaks != nil && leakSkip == "" && len(opts.Tests) > 1 {
 		// Show each leaked goroutine's creators, to tell which test started it.
 		cmd.Env = godebugWith(os.Environ(), fmt.Sprintf("tracebackancestors=%d", leakAncestors))
@@ -430,6 +442,7 @@ type Budget struct {
 	MaxRuns    int         // most runs per test
 	Conditions []Condition // rotated round by round; empty means one default condition
 	Leaks      *LeakCheck  // report goroutines tests leave running; nil means do not check
+	Binaries   *Binaries   // build each test binary once and reuse it; nil means a go test call each run
 }
 
 // RunBudget spends about b.Total rerunning the targets, one at a time. Each gets
@@ -541,6 +554,7 @@ func runFor(ctx context.Context, t Target, share time.Duration, b Budget) (Resul
 			Dir: t.Dir, Pkg: t.Pkg, Tests: []string{t.Test}, Count: count,
 			Condition: b.Conditions[ci],
 			Leaks:     b.Leaks,
+			Binaries:  b.Binaries,
 			Timeout:   max(2*share, time.Minute), // a hung test should not run forever
 		})
 		if ctx.Err() != nil {
