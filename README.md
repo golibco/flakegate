@@ -65,9 +65,25 @@ Common options:
 | `-budget 2m` | How long to spend running tests |
 | `-race` | Also run with Go's race detector |
 | `-leaks=false` | Don't report goroutines tests leave running |
+| `-order=false` | Don't look for tests that fail after another test |
 | `-test TestA,TestB -pkg ./orders` | Check these tests instead of finding them. A subtest is `TestA/case` |
 
 Run `flakegate -h` for all options.
+
+flakegate also looks for tests that fail only after another test. It spends
+a quarter of the budget running each package's tests together in shuffled
+orders. When a test fails there but passes on its own, flakegate narrows the
+tests that ran before it down to the one that breaks it, and gives a
+command that replays that order:
+
+```
+TestVictim fails after TestPolluter (test order, ./cache)
+  what to check: TestPolluter leaves state behind (a global, env var, file or cache) that TestVictim depends on; restore it with t.Cleanup in TestPolluter, or have TestVictim set up its own
+  reproduce: go test -run '^(TestPolluter|TestVictim)$' -count=1 -shuffle=1796613554919085000 ./cache
+```
+
+Only pairs that involve an affected test are reported, so a pull request is
+not blamed for problems it doesn't touch.
 
 flakegate also reports tests that leave goroutines running after they end,
 even when they pass. A leaked goroutine keeps running into later tests, where

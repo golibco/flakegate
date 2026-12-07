@@ -56,6 +56,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	race := fs.Bool("race", false, "also run under the race detector (slower; needs cgo)")
 	stress := fs.Bool("stress", true, "also run while every CPU is kept busy, to expose timing bugs")
 	leaks := fs.Bool("leaks", true, "report goroutines a test leaves running after it ends")
+	order := fs.Bool("order", true, "also run each package's tests together in shuffled orders, to find tests that fail after another test (spends a quarter of -budget)")
 	markdown := fs.String("markdown", "", "also write the report as Markdown to this file, e.g. for a PR comment")
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -129,9 +130,16 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if *count > 0 {
 		results, err = runCount(ctx, targets, *count, runner.Condition{Race: *race}, leakCheck, bins)
 	} else {
+		rerunBudget := *budget
+		if *order {
+			rerunBudget = *budget * 3 / 4
+		}
 		results, err = runner.RunBudget(ctx, targets, runner.Budget{
-			Total: *budget, MaxRuns: *maxRuns, Conditions: conditions(*race, *stress), Leaks: leakCheck, Binaries: bins,
+			Total: rerunBudget, MaxRuns: *maxRuns, Conditions: conditions(*race, *stress), Leaks: leakCheck, Binaries: bins,
 		})
+		if *order && err == nil {
+			md.Order, err = findOrderDeps(ctx, targets, *budget-rerunBudget, bins)
+		}
 	}
 	if err != nil && len(results) == 0 {
 		fmt.Fprintln(stderr, "flakegate:", err)
@@ -150,6 +158,9 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		}
 	}
 	tw.Flush()
+	if len(md.Order) > 0 && code < 2 {
+		code = max(code, 1)
+	}
 	for _, n := range leakSkips(results) {
 		fmt.Fprintf(stdout, "goroutine leaks not checked in %s: %s\n", n.pkg, n.why)
 	}
@@ -157,6 +168,9 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		if r.Fails > 0 || r.Err != "" || r.Leaked > 0 {
 			printDetails(stdout, r)
 		}
+	}
+	for _, d := range md.Order {
+		printOrderDep(stdout, d)
 	}
 	md.Results, md.Elapsed = results, time.Since(start)
 	fmt.Fprintf(stdout, "\n%s in %s\n", plural(len(results), "test"), md.Elapsed.Round(100*time.Millisecond))
@@ -252,6 +266,68 @@ func printDetails(w io.Writer, r runner.Result) {
 	if r.Repro != "" {
 		fmt.Fprintf(w, "  reproduce: %s\n", r.Repro)
 	}
+}
+
+// findOrderDeps checks each package with targets for order-dependent tests,
+// splitting total between them, and keeps those where the victim or the
+// polluter is a target, so a change is not blamed for problems it does not touch.
+func findOrderDeps(ctx context.Context, targets []runner.Target, total time.Duration, bins *runner.Binaries) ([]runner.OrderDep, error) {
+	var pkgs []string
+	isTarget := map[string]bool{}
+	for _, t := range targets {
+		if !isTarget[t.Pkg+" "] {
+			isTarget[t.Pkg+" "] = true
+			pkgs = append(pkgs, t.Pkg)
+		}
+		top, _, _ := strings.Cut(t.Test, "/") // the order check works on top-level tests
+		isTarget[t.Pkg+" "+top] = true
+	}
+	var deps []runner.OrderDep
+	deadline := time.Now().Add(total)
+	for i, p := range pkgs {
+		share := time.Until(deadline) / time.Duration(len(pkgs)-i)
+		found, err := runner.Order{Binaries: bins}.FindOrderDeps(ctx, "", p, share)
+		for _, d := range found {
+			if isTarget[p+" "+d.Victim] || isTarget[p+" "+d.Polluter] {
+				deps = append(deps, d)
+			}
+		}
+		if err != nil && ctx.Err() != nil {
+			return deps, err
+		}
+		// A package whose tests cannot all run together is not checked; the reruns already reported on its tests.
+	}
+	return deps, nil
+}
+
+// orderAdvice says how to fix an order-dependent test.
+func orderAdvice(d runner.OrderDep) string {
+	if d.Polluter == "" {
+		return "a test that runs before it leaves state behind (a global, env var, file or cache) that it depends on; restore that state with t.Cleanup, or have " + d.Victim + " set up its own"
+	}
+	return d.Polluter + " leaves state behind (a global, env var, file or cache) that " + d.Victim + " depends on; restore it with t.Cleanup in " + d.Polluter + ", or have " + d.Victim + " set up its own"
+}
+
+// orderTitle says which test fails after which, e.g. "TestB fails after TestA".
+func orderTitle(d runner.OrderDep) string {
+	if d.Polluter == "" {
+		return d.Victim + " fails after some other tests in its package"
+	}
+	return d.Victim + " fails after " + d.Polluter
+}
+
+// printOrderDep explains an order-dependent test.
+func printOrderDep(w io.Writer, d runner.OrderDep) {
+	fmt.Fprintf(w, "\n%s (test order, %s)\n", orderTitle(d), d.Pkg)
+	fmt.Fprintf(w, "  it passes on its own, and fails when run in the same process after the other test\n")
+	fmt.Fprintf(w, "  what to check: %s\n", orderAdvice(d))
+	if len(d.Failure) > 0 {
+		fmt.Fprintln(w, "  failure:")
+		for _, l := range d.Failure {
+			fmt.Fprintf(w, "    %s\n", strings.TrimSpace(l))
+		}
+	}
+	fmt.Fprintf(w, "  reproduce: %s\n", d.Repro)
 }
 
 // runCount runs each package's targets in one go test call, count times each.

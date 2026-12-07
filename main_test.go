@@ -63,3 +63,23 @@ func TestRunReportsLeaks(t *testing.T) {
 		t.Errorf("output missing %q:\n%s", want, out.String())
 	}
 }
+
+// The order check finds a test that fails after another, and fails the run.
+func TestRunReportsOrderDeps(t *testing.T) {
+	var out, errOut bytes.Buffer
+	code := run(context.Background(), []string{"-pkg", "./internal/runner/testdata/order", "-test", "TestVictim,TestPolluter", "-budget", "8s", "-stress=false"}, &out, &errOut)
+	for _, want := range []string{"TestVictim fails after TestPolluter (test order", "reproduce: go test -run '^(TestPolluter|TestVictim)$'"} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("output missing %q:\n%s", want, out.String())
+		}
+	}
+	if code != 1 {
+		t.Errorf("code %d, want 1; stderr %s", code, errOut.String())
+	}
+
+	out.Reset()
+	code = run(context.Background(), []string{"-pkg", "./internal/runner/testdata/order", "-test", "TestVictim", "-budget", "3s", "-order=false"}, &out, &errOut)
+	if code != 0 || strings.Contains(out.String(), "test order") {
+		t.Errorf("-order=false: code %d, output:\n%s", code, out.String())
+	}
+}

@@ -121,3 +121,24 @@ func TestMarkdownReportLeaks(t *testing.T) {
 		t.Errorf("leaking test not listed first:\n%s", got)
 	}
 }
+
+func TestMarkdownReportOrder(t *testing.T) {
+	got := mdReport{
+		Results: []runner.Result{{Pkg: "./cache", Name: "TestVictim", Passes: 100}, {Pkg: "./cache", Name: "TestPolluter", Passes: 100}},
+		Order: []runner.OrderDep{{Pkg: "./cache", Victim: "TestVictim", Polluter: "TestPolluter",
+			Failure: []string{"    cache_test.go:14: cache not empty"},
+			Repro:   "go test -run '^(TestPolluter|TestVictim)$' -count=1 -shuffle=7 ./cache"}},
+	}.String()
+	for _, want := range []string{
+		"### Flake check: 2 tests, 1 fails after another test",
+		"#### Tests that fail after another test",
+		"<code>TestVictim fails after TestPolluter</code> (<code>./cache</code>)",
+		"TestPolluter leaves state behind",
+		"cache_test.go:14: cache not empty",
+		"go test -run '^(TestPolluter|TestVictim)$' -count=1 -shuffle=7 ./cache",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("report missing %q\n\n%s", want, got)
+		}
+	}
+}
