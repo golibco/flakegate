@@ -49,7 +49,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 	base := fs.String("base", "main", "git ref to compare against; tests affected since its merge base are rerun")
 	pkg := fs.String("pkg", ".", "package to test (with -test)")
-	tests := fs.String("test", "", "comma-separated test names to rerun instead of finding changed tests")
+	tests := fs.String("test", "", "comma-separated test names to rerun instead of finding changed tests; a subtest is Test/Sub")
 	budget := fs.Duration("budget", time.Minute, "total time to spend rerunning tests")
 	maxRuns := fs.Int("max-runs", 1000, "most runs per test within the budget")
 	count := fs.Int("count", 0, "run each test exactly this many times instead of using -budget")

@@ -225,3 +225,59 @@ func TestRunBudgetCancelledKeepsResults(t *testing.T) {
 		t.Errorf("results = %+v, want TestStable's runs from before the cancel", results)
 	}
 }
+
+// A subtest can be rerun on its own; its results are its own, not its parent's
+// or its siblings'.
+func TestRunSubtests(t *testing.T) {
+	rs, err := Run(context.Background(), Options{
+		Pkg:   "./testdata/flaky",
+		Tests: []string{"TestTable/flaky", "TestTable/stable", "TestStable"},
+		Count: 100, // TestTable/flaky fails 1 in 4, so 100 clean runs is about 1 in 3 billion
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	flaky, stable, top := rs[0], rs[1], rs[2]
+	if flaky.Name != "TestTable/flaky" || flaky.Status() != "flaky" || flaky.Runs() != 100 {
+		t.Errorf("TestTable/flaky: %s %s, %d runs; want flaky, 100 runs", flaky.Name, flaky.Status(), flaky.Runs())
+	}
+	if !strings.Contains(strings.Join(flaky.FirstFailure, "\n"), "unlucky draw") {
+		t.Errorf("first failure = %q", flaky.FirstFailure)
+	}
+	if want := "go test -run '^(TestTable)$/^(flaky)$' -count=100"; !strings.HasPrefix(flaky.Repro, want) {
+		t.Errorf("repro = %q, want it to start %q", flaky.Repro, want)
+	}
+	if stable.Status() != "stable" || stable.Runs() != 100 || top.Status() != "stable" || top.Runs() != 100 {
+		t.Errorf("TestTable/stable %s %d runs, TestStable %s %d runs; want stable, 100 runs each", stable.Status(), stable.Runs(), top.Status(), top.Runs())
+	}
+}
+
+func TestRunUnknownSubtest(t *testing.T) {
+	for _, name := range []string{"TestTable/nosuch", "TestNoSuch/flaky"} {
+		_, err := Run(context.Background(), Options{Pkg: "./testdata/flaky", Tests: []string{name}, Count: 1})
+		if err == nil || !strings.Contains(err.Error(), name) {
+			t.Errorf("%s: err = %v; want it to name the test", name, err)
+		}
+		missing, err := Missing(context.Background(), "", "./testdata/flaky", []string{name})
+		if want := name == "TestNoSuch/flaky"; err != nil || (len(missing) == 1) != want {
+			t.Errorf("Missing(%s) = %v, %v; want missing %v (subtests are only known once run)", name, missing, err, want)
+		}
+	}
+}
+
+func TestRunPatternSubtest(t *testing.T) {
+	if got, want := RunPattern([]string{"Test/Producer.Multiple"}), `^(Test)$/^(Producer\.Multiple)$`; got != want {
+		t.Errorf("RunPattern = %q, want %q", got, want)
+	}
+}
+
+func TestRunBudgetSubtest(t *testing.T) {
+	rs, err := RunBudget(context.Background(), []Target{{Pkg: "./testdata/flaky", Test: "TestTable/flaky"}},
+		Budget{Total: 3 * time.Second, MaxRuns: 200, Conditions: []Condition{{CPU: 1}, {CPU: 2}}, Binaries: newBinaries(t)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rs[0].Status() != "flaky" {
+		t.Errorf("TestTable/flaky: %s after %d runs, want flaky", rs[0].Status(), rs[0].Runs())
+	}
+}

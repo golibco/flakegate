@@ -182,6 +182,9 @@ func Run(ctx context.Context, opts Options) ([]Result, error) {
 	if opts.Count < 1 {
 		return nil, fmt.Errorf("count must be at least 1, got %d", opts.Count)
 	}
+	if len(opts.Tests) > 1 && hasSubtest(opts.Tests) {
+		return runEach(ctx, opts)
+	}
 	pkg := opts.Pkg
 	if pkg == "" {
 		pkg = "."
@@ -258,11 +261,11 @@ func Run(ctx context.Context, opts Options) ([]Result, error) {
 			len(pkgOutput) < maxFailureLines {
 			pkgOutput = append(pkgOutput, strings.TrimRight(ev.Output, "\n"))
 		}
-		name, _, _ := strings.Cut(ev.Test, "/") // fold subtest output into its test
-		r, ok := byName[name]
+		name, ok := target(byName, ev.Test) // fold subtest output into its test
 		if !ok {
-			continue // package events
+			continue // package events, or tests not asked for
 		}
+		r := byName[name]
 		switch {
 		case ev.Action == "run" && ev.Test == name:
 			current[name] = nil
@@ -380,13 +383,64 @@ func Stress(n int) (stop func()) {
 	}
 }
 
-// RunPattern builds a -run regexp that matches exactly the given top-level tests.
+// target returns which of the tests in byName the event for test belongs to:
+// the test itself, or the nearest enclosing one for a subtest.
+func target(byName map[string]*Result, test string) (string, bool) {
+	for name := test; name != ""; {
+		if _, ok := byName[name]; ok {
+			return name, true
+		}
+		i := strings.LastIndex(name, "/")
+		if i < 0 {
+			break
+		}
+		name = name[:i]
+	}
+	return "", false
+}
+
+// RunPattern builds a -run regexp that matches exactly the given tests. They
+// are top-level tests, such as TestFoo, or one subtest, such as
+// Test/ProducerMultipleListeners: go test matches each level of a name
+// separately, so a pattern cannot pick several subtests of different tests.
 func RunPattern(tests []string) string {
+	if len(tests) == 1 {
+		levels := strings.Split(tests[0], "/")
+		for i, l := range levels {
+			levels[i] = "^(" + regexp.QuoteMeta(l) + ")$"
+		}
+		return strings.Join(levels, "/")
+	}
 	quoted := make([]string, len(tests))
 	for i, t := range tests {
 		quoted[i] = regexp.QuoteMeta(t)
 	}
 	return "^(" + strings.Join(quoted, "|") + ")$"
+}
+
+// hasSubtest reports whether any of tests names a subtest.
+func hasSubtest(tests []string) bool {
+	for _, t := range tests {
+		if strings.Contains(t, "/") {
+			return true
+		}
+	}
+	return false
+}
+
+// runEach runs each test in its own call, for sets one -run pattern cannot match exactly.
+func runEach(ctx context.Context, opts Options) ([]Result, error) {
+	var results []Result
+	for _, t := range opts.Tests {
+		o := opts
+		o.Tests = []string{t}
+		rs, err := Run(ctx, o)
+		if err != nil {
+			return nil, err
+		}
+		results = append(results, rs...)
+	}
+	return results, nil
 }
 
 // buildOutput pulls compiler errors out of `go test -json` output.
@@ -404,12 +458,22 @@ func buildOutput(out []byte) string {
 
 // Missing returns which of tests are not defined in pkg, using `go test -list`,
 // which compiles the package and names its tests without running them. It
-// fails if the package does not build.
+// fails if the package does not build. A subtest such as Test/Sub is checked
+// by its top-level test, since subtests are only known once they run.
 func Missing(ctx context.Context, dir, pkg string, tests []string) ([]string, error) {
 	if pkg == "" {
 		pkg = "."
 	}
-	cmd := exec.CommandContext(ctx, "go", "test", "-list", RunPattern(tests), pkg)
+	var tops []string
+	seen := map[string]bool{}
+	for _, t := range tests {
+		top, _, _ := strings.Cut(t, "/")
+		if !seen[top] {
+			seen[top] = true
+			tops = append(tops, top)
+		}
+	}
+	cmd := exec.CommandContext(ctx, "go", "test", "-list", RunPattern(tops), pkg)
 	cmd.Dir = dir
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
@@ -422,7 +486,7 @@ func Missing(ctx context.Context, dir, pkg string, tests []string) ([]string, er
 	}
 	var missing []string
 	for _, t := range tests {
-		if !found[t] {
+		if top, _, _ := strings.Cut(t, "/"); !found[top] {
 			missing = append(missing, t)
 		}
 	}
