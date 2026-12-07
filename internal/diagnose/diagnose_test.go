@@ -82,6 +82,19 @@ func TestExplain(t *testing.T) {
 				Tallies: []runner.Tally{tally(1, false, 9, 1), tally(8, false, 9, 1)}},
 			cause: "unknown",
 		},
+		{
+			name: "leaked goroutines",
+			r: runner.Result{Passes: 18, Fails: 2, FirstFailure: []string{"got 3, want 4"}, Leaked: 20, LeakRuns: 20,
+				Tallies: []runner.Tally{tally(1, false, 9, 1), tally(8, false, 9, 1)}},
+			cause:    "leaked goroutine",
+			evidence: "leaves goroutines running after it ends (20 after 20 runs)",
+		},
+		{
+			name:     "leak as extra evidence for a timeout",
+			r:        runner.Result{Passes: 9, Fails: 1, Leaked: 3, LeakRuns: 10, FirstFailure: []string{"x_test.go:5: timed out"}},
+			cause:    "async wait",
+			evidence: "leaves goroutines running",
+		},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

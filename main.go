@@ -55,6 +55,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	count := fs.Int("count", 0, "run each test exactly this many times instead of using -budget")
 	race := fs.Bool("race", false, "also run under the race detector (slower; needs cgo)")
 	stress := fs.Bool("stress", true, "also run while every CPU is kept busy, to expose timing bugs")
+	leaks := fs.Bool("leaks", true, "report goroutines a test leaves running after it ends")
 	markdown := fs.String("markdown", "", "also write the report as Markdown to this file, e.g. for a PR comment")
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -113,14 +114,20 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout)
 	}
 
+	var leakCheck *runner.LeakCheck
+	if *leaks {
+		leakCheck = runner.NewLeakCheck()
+		defer leakCheck.Close()
+	}
+
 	start := time.Now()
 	var results []runner.Result
 	var err error
 	if *count > 0 {
-		results, err = runCount(ctx, targets, *count, runner.Condition{Race: *race})
+		results, err = runCount(ctx, targets, *count, runner.Condition{Race: *race}, leakCheck)
 	} else {
 		results, err = runner.RunBudget(ctx, targets, runner.Budget{
-			Total: *budget, MaxRuns: *maxRuns, Conditions: conditions(*race, *stress),
+			Total: *budget, MaxRuns: *maxRuns, Conditions: conditions(*race, *stress), Leaks: leakCheck,
 		})
 	}
 	if err != nil && len(results) == 0 {
@@ -140,8 +147,11 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		}
 	}
 	tw.Flush()
+	for _, n := range leakSkips(results) {
+		fmt.Fprintf(stdout, "goroutine leaks not checked in %s: %s\n", n.pkg, n.why)
+	}
 	for _, r := range results {
-		if r.Fails > 0 || r.Err != "" {
+		if r.Fails > 0 || r.Err != "" || r.Leaked > 0 {
 			printDetails(stdout, r)
 		}
 	}
@@ -228,13 +238,21 @@ func printDetails(w io.Writer, r runner.Result) {
 			fmt.Fprintf(w, "    %s\n", strings.TrimSpace(l))
 		}
 	}
+	if r.Leaked > 0 {
+		fmt.Fprintf(w, "  leaves goroutines running: %s\n", leakSummary(r))
+		fmt.Fprintf(w, "  to fix the leak: %s\n", leakAdvice)
+		fmt.Fprintln(w, "  first goroutine left running:")
+		for _, l := range r.Leak {
+			fmt.Fprintf(w, "    %s\n", strings.TrimSpace(l))
+		}
+	}
 	if r.Repro != "" {
 		fmt.Fprintf(w, "  reproduce: %s\n", r.Repro)
 	}
 }
 
 // runCount runs each package's targets in one go test call, count times each.
-func runCount(ctx context.Context, targets []runner.Target, count int, cond runner.Condition) ([]runner.Result, error) {
+func runCount(ctx context.Context, targets []runner.Target, count int, cond runner.Condition, leaks *runner.LeakCheck) ([]runner.Result, error) {
 	var order []string
 	byPkg := map[string][]string{}
 	for _, t := range targets {
@@ -245,7 +263,7 @@ func runCount(ctx context.Context, targets []runner.Target, count int, cond runn
 	}
 	var results []runner.Result
 	for _, p := range order {
-		rs, err := runner.Run(ctx, runner.Options{Pkg: p, Tests: byPkg[p], Count: count, Condition: cond})
+		rs, err := runner.Run(ctx, runner.Options{Pkg: p, Tests: byPkg[p], Count: count, Condition: cond, Leaks: leaks})
 		if ctx.Err() != nil {
 			return results, ctx.Err()
 		}
@@ -260,8 +278,17 @@ func runCount(ctx context.Context, targets []runner.Target, count int, cond runn
 	return results, nil
 }
 
-// verdict says what the runs show about how often the test fails.
+// verdict says what the runs show about how often the test fails, and
+// whether it leaves goroutines running.
 func verdict(r runner.Result) string {
+	v := failVerdict(r)
+	if r.Leaked > 0 {
+		v += "; leaves goroutines running"
+	}
+	return v
+}
+
+func failVerdict(r runner.Result) string {
 	if r.Race {
 		// The race detector reports each race once per process, so a rate would understate it.
 		return "data race found by -race"
@@ -282,6 +309,33 @@ func verdict(r runner.Result) string {
 	default:
 		return "fails every run"
 	}
+}
+
+// leakAdvice says how to stop a test leaving goroutines running.
+const leakAdvice = "stop every goroutine the test starts before it returns: close a channel, cancel a context, or wait on a WaitGroup"
+
+// leakSummary says how many goroutines a test left running, e.g. "12 after 12 runs, about one per run".
+func leakSummary(r runner.Result) string {
+	s := fmt.Sprintf("%d after %s", r.Leaked, plural(r.LeakRuns, "run"))
+	if r.LeakRuns > 1 && r.Leaked >= r.LeakRuns {
+		s += ", about one or more per run"
+	}
+	return s
+}
+
+type leakSkip struct{ pkg, why string }
+
+// leakSkips lists, once per package, why goroutine leaks were not checked there.
+func leakSkips(rs []runner.Result) []leakSkip {
+	var out []leakSkip
+	seen := map[string]bool{}
+	for _, r := range rs {
+		if r.LeakSkip != "" && !seen[r.Pkg] {
+			seen[r.Pkg] = true
+			out = append(out, leakSkip{r.Pkg, r.LeakSkip})
+		}
+	}
+	return out
 }
 
 func percent(p float64) string {

@@ -54,6 +54,11 @@ func Explain(r runner.Result) (Diagnosis, bool) {
 	if worseUnderStress != "" {
 		cond = append(cond, worseUnderStress)
 	}
+	leaked := ""
+	if r.Leaked > 0 {
+		leaked = fmt.Sprintf("it leaves goroutines running after it ends (%d after %d runs)", r.Leaked, r.LeakRuns)
+		cond = append(cond, leaked)
+	}
 
 	switch {
 	case r.Race:
@@ -84,6 +89,12 @@ func Explain(r runner.Result) (Diagnosis, bool) {
 		return Diagnosis{
 			Cause:    "timing",
 			Advice:   "the test is sensitive to how fast the machine is; look for sleeps, timers and fixed deadlines",
+			Evidence: cond,
+		}, true
+	case leaked != "":
+		return Diagnosis{
+			Cause:    "leaked goroutine",
+			Advice:   "a goroutine from this run or an earlier one is still running and can interfere; stop every goroutine the test starts before it returns",
 			Evidence: cond,
 		}, true
 	case orderWords.MatchString(text):

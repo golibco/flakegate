@@ -36,3 +36,30 @@ func TestRunReportsErroredTest(t *testing.T) {
 		}
 	}
 }
+
+// A test that passes but leaves goroutines running is reported, without
+// changing the exit code; -leaks=false turns the check off.
+func TestRunReportsLeaks(t *testing.T) {
+	var out, errOut bytes.Buffer
+	code := run(context.Background(), []string{"-pkg", "./internal/runner/testdata/leaky", "-test", "TestLeaks,TestClean", "-count", "3"}, &out, &errOut)
+	for _, want := range []string{"stable  fails <63% of runs (95% confidence); leaves goroutines running", "leaves goroutines running: 3 after 3 runs", "first goroutine left running:", "startWorker"} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("output missing %q", want)
+		}
+	}
+	if code != 0 || strings.Contains(out.String(), "TestClean stable") {
+		t.Errorf("code %d, want 0 and no details for TestClean; stdout:\n%s\nstderr: %s", code, out.String(), errOut.String())
+	}
+
+	out.Reset()
+	code = run(context.Background(), []string{"-pkg", "./internal/runner/testdata/leaky", "-test", "TestLeaks", "-count", "2", "-leaks=false"}, &out, &errOut)
+	if code != 0 || strings.Contains(out.String(), "goroutines running") {
+		t.Errorf("-leaks=false: code %d, stdout:\n%s", code, out.String())
+	}
+
+	out.Reset()
+	run(context.Background(), []string{"-pkg", "./internal/runner/testdata/testmain", "-test", "TestLeaks", "-count", "1"}, &out, &errOut)
+	if want := "goroutine leaks not checked in ./internal/runner/testdata/testmain: it has its own TestMain"; !strings.Contains(out.String(), want) {
+		t.Errorf("output missing %q:\n%s", want, out.String())
+	}
+}
