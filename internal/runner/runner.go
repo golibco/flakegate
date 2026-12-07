@@ -167,9 +167,6 @@ type event struct {
 	Output string
 }
 
-// maxFailureLines caps how much of a failed run's output is kept.
-const maxFailureLines = 8
-
 // maxLeakLines caps how much of a leaked goroutine's stack is kept.
 const maxLeakLines = 12
 
@@ -274,7 +271,7 @@ func Run(ctx context.Context, opts Options) ([]Result, error) {
 				r.Race = true
 			}
 			if keepLine(ev.Output) {
-				current[name] = append(current[name], strings.TrimRight(ev.Output, "\n"))
+				current[name] = capture(current[name], strings.TrimRight(ev.Output, "\n"))
 			}
 		case ev.Action == "pass" && ev.Test == name:
 			r.Passes++
@@ -283,10 +280,7 @@ func Run(ctx context.Context, opts Options) ([]Result, error) {
 		case ev.Action == "fail" && ev.Test == name:
 			r.Fails++
 			if r.FirstFailure == nil {
-				r.FirstFailure = current[name]
-				if len(r.FirstFailure) > maxFailureLines {
-					r.FirstFailure = r.FirstFailure[:maxFailureLines]
-				}
+				r.FirstFailure = failureLines(current[name], maxFailureLines)
 				if r.FirstFailure == nil {
 					r.FirstFailure = []string{}
 				}
