@@ -14,6 +14,9 @@ inputs:
   race:
     description: Also run under the race detector.
     default: "false"
+  leaks:
+    description: Report goroutines tests leave running after they end.
+    default: "true"
   fail-on-flaky:
     description: Fail the job when a test fails at least once.
     default: "true"
@@ -54,6 +57,7 @@ runs:
         BASE_REF: ${{ github.base_ref }}
         BUDGET: ${{ inputs.budget }}
         RACE: ${{ inputs.race }}
+        LEAKS: ${{ inputs.leaks }}
       run: |
         base="$BASE"
         if [ -z "$base" ]; then
@@ -70,7 +74,7 @@ runs:
           exit 1
         fi
         set +e
-        "$RUNNER_TEMP/flakegate" -base "$base" -budget "$BUDGET" -race="$RACE" -markdown "$RUNNER_TEMP/flakegate.md"
+        "$RUNNER_TEMP/flakegate" -base "$base" -budget "$BUDGET" -race="$RACE" -leaks="$LEAKS" -markdown "$RUNNER_TEMP/flakegate.md"
         code=$?
         set -e
         case $code in

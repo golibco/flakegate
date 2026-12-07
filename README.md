@@ -64,9 +64,18 @@ Common options:
 | `-base main` | Branch to compare against |
 | `-budget 2m` | How long to spend running tests |
 | `-race` | Also run with Go's race detector |
+| `-leaks=false` | Don't report goroutines tests leave running |
 | `-test TestA,TestB -pkg ./orders` | Check these tests instead of finding them |
 
 Run `flakegate -h` for all options.
+
+flakegate also reports tests that leave goroutines running after they end,
+even when they pass. A leaked goroutine keeps running into later tests, where
+it can change shared state or make them fail. The report shows where the
+goroutine is stuck and which test started it. Leaks don't change the exit
+code. The check adds a `TestMain` to the package while it runs, without
+changing your files, so packages with their own `TestMain` are not checked
+(use [goleak](https://github.com/uber-go/goleak) there).
 
 When a test fails only while the CPUs are busy, its reproduce command starts
 with `flakegate stress --`, which runs any command while every CPU is kept

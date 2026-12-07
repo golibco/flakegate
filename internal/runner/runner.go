@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"os"
 	"os/exec"
 	"regexp"
 	"runtime"
@@ -59,6 +60,7 @@ type Options struct {
 	Dir       string        // working directory for go test; empty means the current one
 	Timeout   time.Duration // go test -timeout for the whole invocation; 0 means go's default (10m)
 	Condition Condition
+	Leaks     *LeakCheck // report goroutines the tests leave running; nil means do not check
 }
 
 // Tally counts the runs of a test under one condition.
@@ -79,6 +81,13 @@ type Result struct {
 	FirstFailure []string // the test's own output from its first failed run
 	Repro        string   // a go test command that replays the first failed run
 	Err          string   // why flakegate could not finish checking this test; empty if it did
+
+	// Goroutines the test left running after it ended, from the go test call
+	// that left the most. Zero when it left none or was not checked.
+	Leaked   int
+	LeakRuns int      // runs of the test in that call: Leaked close to it means every run leaks
+	Leak     []string // stack of the first goroutine left running in that call
+	LeakSkip string   // why leaks were not checked, e.g. the package has its own TestMain; empty if they were
 }
 
 // Runs is the number of runs that finished.
@@ -126,6 +135,12 @@ func (r *Result) add(o Result) {
 	r.Fails += o.Fails
 	r.Skips += o.Skips
 	r.Race = r.Race || o.Race
+	if o.Leaked > r.Leaked {
+		r.Leaked, r.LeakRuns, r.Leak = o.Leaked, o.LeakRuns, o.Leak
+	}
+	if r.LeakSkip == "" {
+		r.LeakSkip = o.LeakSkip
+	}
 	if r.FirstFailure == nil && o.FirstFailure != nil {
 		r.FirstFailure, r.Repro = o.FirstFailure, o.Repro
 	}
@@ -154,6 +169,9 @@ type event struct {
 // maxFailureLines caps how much of a failed run's output is kept.
 const maxFailureLines = 8
 
+// maxLeakLines caps how much of a leaked goroutine's stack is kept.
+const maxLeakLines = 12
+
 // Run runs the tests Count times with `go test -json -shuffle=on` and returns
 // one Result per test, in the order given.
 func Run(ctx context.Context, opts Options) ([]Result, error) {
@@ -176,8 +194,20 @@ func Run(ctx context.Context, opts Options) ([]Result, error) {
 	if opts.Timeout > 0 {
 		args = append(args, "-timeout="+opts.Timeout.String())
 	}
+	var leakSkip string
+	if opts.Leaks != nil {
+		if s := opts.Leaks.setup(ctx, opts.Dir, pkg); s.overlay != "" {
+			args = append(args, "-overlay="+s.overlay)
+		} else {
+			leakSkip = s.skip
+		}
+	}
 	cmd := exec.CommandContext(ctx, "go", append(args, pkg)...)
 	cmd.Dir = opts.Dir
+	if opts.Leaks != nil && leakSkip == "" && len(opts.Tests) > 1 {
+		// Show each leaked goroutine's creators, to tell which test started it.
+		cmd.Env = godebugWith(os.Environ(), fmt.Sprintf("tracebackancestors=%d", leakAncestors))
+	}
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -196,6 +226,7 @@ func Run(ctx context.Context, opts Options) ([]Result, error) {
 		byName[name] = &Result{Pkg: pkg, Name: name}
 	}
 	seed := ""
+	var leaks leakReport
 	var pkgOutput []string // output outside any test, e.g. a crash before the first one
 	sc := bufio.NewScanner(&stdout)
 	sc.Buffer(make([]byte, 0, 64*1024), 10*1024*1024)
@@ -206,6 +237,9 @@ func Run(ctx context.Context, opts Options) ([]Result, error) {
 		}
 		if ev.Test == "" && ev.Action == "output" && strings.HasPrefix(ev.Output, "-test.shuffle ") {
 			seed = strings.TrimSpace(strings.TrimPrefix(ev.Output, "-test.shuffle "))
+			continue
+		}
+		if ev.Test == "" && ev.Action == "output" && parseLeakLine(&leaks, ev.Output) {
 			continue
 		}
 		if ev.Test == "" && ev.Action == "output" && keepLine(ev.Output) && !strings.HasPrefix(ev.Output, "ok ") &&
@@ -256,6 +290,12 @@ func Run(ctx context.Context, opts Options) ([]Result, error) {
 			missing = append(missing, name)
 		}
 		r.Tallies = []Tally{{Condition: opts.Condition, Passes: r.Passes, Fails: r.Fails}}
+		r.LeakSkip = leakSkip
+		if leaks.seen {
+			if n, st := leaksOf(leaks, name, opts.Tests); n > 0 {
+				r.Leaked, r.LeakRuns, r.Leak = n, r.Runs()+r.Skips, trimStack(st, maxLeakLines)
+			}
+		}
 		if r.Fails > 0 {
 			r.Repro = repro(name, opts, pkg, seed)
 		}
@@ -389,6 +429,7 @@ type Budget struct {
 	Total      time.Duration
 	MaxRuns    int         // most runs per test
 	Conditions []Condition // rotated round by round; empty means one default condition
+	Leaks      *LeakCheck  // report goroutines tests leave running; nil means do not check
 }
 
 // RunBudget spends about b.Total rerunning the targets, one at a time. Each gets
@@ -499,6 +540,7 @@ func runFor(ctx context.Context, t Target, share time.Duration, b Budget) (Resul
 		rs, err := Run(ctx, Options{
 			Dir: t.Dir, Pkg: t.Pkg, Tests: []string{t.Test}, Count: count,
 			Condition: b.Conditions[ci],
+			Leaks:     b.Leaks,
 			Timeout:   max(2*share, time.Minute), // a hung test should not run forever
 		})
 		if ctx.Err() != nil {

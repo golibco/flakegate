@@ -97,3 +97,27 @@ func TestMarkdownReportErrorAndStopped(t *testing.T) {
 		t.Errorf("errored test not listed first:\n%s", got)
 	}
 }
+
+func TestMarkdownReportLeaks(t *testing.T) {
+	got := mdReport{Results: []runner.Result{
+		{Pkg: ".", Name: "TestStable", Passes: 100},
+		{Pkg: ".", Name: "TestLeaks", Passes: 12, Leaked: 12, LeakRuns: 12,
+			Leak: []string{"goroutine 7 [chan receive]:", "p.startWorker.func1()"}},
+		{Pkg: "./own", Name: "TestOwnMain", Passes: 5, LeakSkip: "it has its own TestMain"},
+	}}.String()
+	for _, want := range []string{
+		"### Flake check: 3 tests, none failed (1 leaves goroutines running)",
+		"| `TestLeaks` | `.` | 0/12 | stable: fails <22% of runs (95% confidence); leaves goroutines running |",
+		"<code>TestLeaks</code> stable: details</summary>",
+		"**Leaves goroutines running:** 12 after 12 runs, about one or more per run.",
+		"goroutine 7 [chan receive]:\np.startWorker.func1()",
+		"Goroutine leaks not checked in `./own`: it has its own TestMain.",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("report missing %q\n\n%s", want, got)
+		}
+	}
+	if strings.Index(got, "`TestLeaks` |") > strings.Index(got, "`TestStable` |") {
+		t.Errorf("leaking test not listed first:\n%s", got)
+	}
+}

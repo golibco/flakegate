@@ -33,10 +33,13 @@ func (m mdReport) String() string {
 		return b.String()
 	}
 
-	bad, skipped, errored := 0, 0, 0
+	bad, skipped, errored, leaking := 0, 0, 0, 0
 	for _, r := range m.Results {
 		if r.Fails > 0 {
 			bad++
+		}
+		if r.Leaked > 0 {
+			leaking++
 		}
 		switch r.Status() {
 		case "skipped":
@@ -51,6 +54,11 @@ func (m mdReport) String() string {
 	}
 	if skipped > 0 {
 		notes = append(notes, fmt.Sprintf("%d skipped", skipped))
+	}
+	if leaking == 1 {
+		notes = append(notes, "1 leaves goroutines running")
+	} else if leaking > 1 {
+		notes = append(notes, fmt.Sprintf("%d leave goroutines running", leaking))
 	}
 	note := ""
 	if len(notes) > 0 {
@@ -93,10 +101,14 @@ func (m mdReport) String() string {
 	}
 
 	for _, r := range m.Results {
-		if r.Fails == 0 && r.Err == "" {
+		if !needsDetails(r) {
 			continue
 		}
-		fmt.Fprintf(&b, "\n<details><summary><code>%s</code> %s: details and reproduce command</summary>\n\n", r.Name, r.Status())
+		what := "details and reproduce command"
+		if r.Repro == "" {
+			what = "details"
+		}
+		fmt.Fprintf(&b, "\n<details><summary><code>%s</code> %s: %s</summary>\n\n", r.Name, r.Status(), what)
 		if r.Err != "" {
 			b.WriteString("Could not finish running it:\n\n```text\n" + strings.TrimSpace(r.Err) + "\n```\n\n")
 		}
@@ -122,6 +134,14 @@ func (m mdReport) String() string {
 			}
 			b.WriteString("```\n\n")
 		}
+		if r.Leaked > 0 {
+			b.WriteString("**Leaves goroutines running:** " + leakSummary(r) + ". To fix it, " + leakAdvice + ".\n\n")
+			b.WriteString("First goroutine left running:\n\n```text\n")
+			for _, l := range r.Leak {
+				b.WriteString(strings.TrimSpace(l) + "\n")
+			}
+			b.WriteString("```\n\n")
+		}
 		if r.Repro != "" {
 			b.WriteString("Reproduce:\n\n```sh\n" + r.Repro + "\n```\n\n")
 		}
@@ -138,20 +158,28 @@ func (m mdReport) String() string {
 	if m.Base != "" {
 		fmt.Fprintf(&b, ", tests affected since `%s`", m.Base)
 	}
-	b.WriteString(". Stable means no failure seen; the bound is how often it could still fail.</sub>\n")
+	b.WriteString(". Stable means no failure seen; the bound is how often it could still fail.")
+	for _, n := range leakSkips(m.Results) {
+		fmt.Fprintf(&b, " Goroutine leaks not checked in `%s`: %s.", n.pkg, cell(n.why))
+	}
+	b.WriteString("</sub>\n")
 	return b.String()
 }
 
-// sortedBad lists failing, flaky and errored tests first, keeping the order within each group.
+// needsDetails reports whether a test gets a details section: it failed,
+// errored or left goroutines running.
+func needsDetails(r runner.Result) bool { return r.Fails > 0 || r.Err != "" || r.Leaked > 0 }
+
+// sortedBad lists failing, flaky, errored and leaking tests first, keeping the order within each group.
 func sortedBad(rs []runner.Result) []runner.Result {
 	out := make([]runner.Result, 0, len(rs))
 	for _, r := range rs {
-		if r.Fails > 0 || r.Err != "" {
+		if needsDetails(r) {
 			out = append(out, r)
 		}
 	}
 	for _, r := range rs {
-		if r.Fails == 0 && r.Err == "" {
+		if !needsDetails(r) {
 			out = append(out, r)
 		}
 	}
