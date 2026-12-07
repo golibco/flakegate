@@ -33,8 +33,12 @@ func (d Diagnosis) String() string {
 
 var (
 	timeoutWords = regexp.MustCompile(`(?i)time(d)?[ -]?out|deadline exceeded|did not (finish|complete|return)|within \d+ ?(ns|µs|us|ms|s|m)\b|took too long|waited`)
-	networkWords = regexp.MustCompile(`(?i)connection refused|address already in use|no such host|connection reset|broken pipe|network is unreachable|dial (tcp|udp)`)
-	orderWords   = regexp.MustCompile(`(?i)already exists|duplicate|not found|unexpected count|expected \d+ (rows|items|entries)`)
+	// exhaustedWords are errors from the machine running out of local ports or
+	// file handles. Many fast reruns of tests that open connections can cause
+	// this themselves: closed TCP connections hold their port for a while.
+	exhaustedWords = regexp.MustCompile(`(?i)can'?t assign requested address|cannot assign requested address|too many open files|no buffer space available`)
+	networkWords   = regexp.MustCompile(`(?i)connection refused|address already in use|no such host|connection reset|broken pipe|network is unreachable|dial (tcp|udp)`)
+	orderWords     = regexp.MustCompile(`(?i)already exists|duplicate|not found|unexpected count|expected \d+ (rows|items|entries)`)
 )
 
 // Explain returns the likely cause of r's failures, or false if r never failed.
@@ -66,6 +70,12 @@ func Explain(r runner.Result) (Diagnosis, bool) {
 			Cause:    "data race",
 			Advice:   "two goroutines use the same variable without synchronization; the race report shows both stacks",
 			Evidence: append([]string{"the race detector reported a race"}, cond...),
+		}, true
+	case exhaustedWords.MatchString(text):
+		return Diagnosis{
+			Cause:    "out of ports or file handles",
+			Advice:   "the machine ran out of local ports or file handles, which many fast reruns can cause by themselves; rerun it with plain go test to see if it still fails, and check that the test closes its connections and files",
+			Evidence: append([]string{"the failure mentions " + quote(exhaustedWords.FindString(text))}, cond...),
 		}, true
 	case networkWords.MatchString(text):
 		return Diagnosis{
