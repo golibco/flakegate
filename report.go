@@ -20,6 +20,7 @@ type mdReport struct {
 	Count   int               // fixed runs per test; 0 when the budget was used
 	Reasons map[string]string // "pkg name" -> why the test was picked
 	Results []runner.Result
+	Order   []runner.OrderDep // tests that fail after another test
 	Elapsed time.Duration
 	Stopped string // why the run ended before every test was checked; empty if it did not
 }
@@ -64,8 +65,17 @@ func (m mdReport) String() string {
 	if len(notes) > 0 {
 		note = " (" + strings.Join(notes, ", ") + ")"
 	}
+	order := ""
+	if len(m.Order) == 1 {
+		order = ", 1 fails after another test"
+	} else if len(m.Order) > 1 {
+		order = fmt.Sprintf(", %d fail after other tests", len(m.Order))
+	}
 	switch {
+	case len(m.Order) > 0 && bad == 0:
+		fmt.Fprintf(&b, "### Flake check: %s%s%s\n\n", plural(len(m.Results), "test"), order, note)
 	case bad > 0:
+		note = order + note
 		fmt.Fprintf(&b, "### Flake check: %d of %s failed at least once%s\n\n", bad, plural(len(m.Results), "test"), note)
 	case note != "":
 		fmt.Fprintf(&b, "### Flake check: %s, none failed%s\n\n", plural(len(m.Results), "test"), note)
@@ -146,6 +156,22 @@ func (m mdReport) String() string {
 			b.WriteString("Reproduce:\n\n```sh\n" + r.Repro + "\n```\n\n")
 		}
 		b.WriteString("</details>\n")
+	}
+
+	if len(m.Order) > 0 {
+		b.WriteString("\n#### Tests that fail after another test\n\nEach passes on its own, and fails when run in the same process after the other test.\n")
+		for _, d := range m.Order {
+			fmt.Fprintf(&b, "\n<details><summary><code>%s</code> (<code>%s</code>)</summary>\n\n", cell(orderTitle(d)), d.Pkg)
+			b.WriteString("What to check: " + cell(orderAdvice(d)) + ".\n\n")
+			if len(d.Failure) > 0 {
+				b.WriteString("Failure:\n\n```text\n")
+				for _, l := range d.Failure {
+					b.WriteString(strings.TrimSpace(l) + "\n")
+				}
+				b.WriteString("```\n\n")
+			}
+			b.WriteString("Reproduce:\n\n```sh\n" + d.Repro + "\n```\n\n</details>\n")
+		}
 	}
 
 	var how string
