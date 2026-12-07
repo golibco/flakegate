@@ -37,6 +37,18 @@ func TestExplain(t *testing.T) {
 			evidence: "deadline exceeded",
 		},
 		{
+			name:     "out of local ports",
+			r:        runner.Result{Passes: 10, Fails: 622, FirstFailure: []string{"client_server_test.go:592: resp=nil, err=dial tcp 127.0.0.1:55454: connect: can't assign requested address"}},
+			cause:    "out of ports or file handles",
+			evidence: `"can't assign requested address"`,
+		},
+		{
+			name:     "out of file handles",
+			r:        runner.Result{Passes: 9, Fails: 1, FirstFailure: []string{"x_test.go:5: open /tmp/x: too many open files"}},
+			cause:    "out of ports or file handles",
+			evidence: "too many open files",
+		},
+		{
 			name:     "port in use",
 			r:        runner.Result{Passes: 9, Fails: 1, FirstFailure: []string{"listen tcp :8080: bind: address already in use"}},
 			cause:    "network or port",
