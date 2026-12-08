@@ -20,7 +20,11 @@ ones are flaky.
    tests get hundreds of runs, slow ones fewer. It switches between one CPU,
    all CPUs, and all CPUs kept busy, because a busy machine brings out timing
    bugs much sooner.
-3. **Reports the result.** A test that never failed gets an honest bound, like
+3. **Checks the base branch.** Each test that failed is rerun on the commit
+   your branch started from, under the same conditions. A test that fails
+   about as often there is reported, but doesn't fail your branch: it was
+   flaky before your change.
+4. **Reports the result.** A test that never failed gets an honest bound, like
    "fails <0.3% of runs". A flaky test gets its likely cause, its error
    message and a command to reproduce it.
 
@@ -52,8 +56,8 @@ TestCheckout flaky
   reproduce: go test -run '^(TestCheckout)$' -count=398 -shuffle=1796527201769079000 -cpu=10 ./orders
 ```
 
-It exits with 0 if every test is stable, 1 if any test failed at least once,
-and 2 if it could not run. Test names are checked before any run, so a typo
+It exits with 0 if every test is stable, 1 if any test failed at least once
+and didn't fail as often before your change, and 2 if it could not run. Test names are checked before any run, so a typo
 fails in seconds. If one test cannot be run, or you stop flakegate early, it
 still reports every result it has, and exits with 2.
 
@@ -66,6 +70,7 @@ Common options:
 | `-race` | Also run with Go's race detector |
 | `-leaks=false` | Don't report goroutines tests leave running |
 | `-order=false` | Don't look for tests that fail after another test |
+| `-base-check=false` | Don't rerun failing tests on the base branch; any failure fails the run |
 | `-test TestA,TestB -pkg ./orders` | Check these tests instead of finding them. A subtest is `TestA/case` |
 
 Run `flakegate -h` for all options.
@@ -84,6 +89,21 @@ TestVictim fails after TestPolluter (test order, ./cache)
 
 Only pairs that involve an affected test are reported, so a pull request is
 not blamed for problems it doesn't touch.
+
+When a test fails, flakegate checks out the commit your branch started from
+in a temporary git worktree and reruns the test there, up to as many times
+and under the same conditions. This takes up to the budget again, and only
+when a test failed. Each failing test then says what the base branch shows:
+
+```
+./orders  TestCheckout  4/1000 failed  flaky  fails about 0.40% of runs; never failed on base 3f2a9c1 (0/1000)
+./orders  TestRefund    9/1000 failed  flaky  fails about 0.90% of runs; fails as often on base 3f2a9c1 (8/1000), so not caused by this change
+```
+
+A test is blamed on your branch if it is new, never failed on base, or fails
+clearly more often than on base (at least twice as often, and unlikely to be
+chance). If the base commit can't be checked, for example because it doesn't
+build, the failure is blamed too.
 
 flakegate also reports tests that leave goroutines running after they end,
 even when they pass. A leaked goroutine keeps running into later tests, where

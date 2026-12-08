@@ -28,6 +28,7 @@ import (
 	"text/tabwriter"
 	"time"
 
+	"github.com/golibco/flakegate/internal/basecheck"
 	"github.com/golibco/flakegate/internal/changes"
 	"github.com/golibco/flakegate/internal/diagnose"
 	"github.com/golibco/flakegate/internal/runner"
@@ -57,6 +58,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	stress := fs.Bool("stress", true, "also run while every CPU is kept busy, to expose timing bugs")
 	leaks := fs.Bool("leaks", true, "report goroutines a test leaves running after it ends")
 	order := fs.Bool("order", true, "also run each package's tests together in shuffled orders, to find tests that fail after another test (spends a quarter of -budget)")
+	baseCheck := fs.Bool("base-check", true, "rerun tests that fail on the base commit too; a test that fails as often there does not fail the run (spends up to -budget more, only when a test fails)")
 	markdown := fs.String("markdown", "", "also write the report as Markdown to this file, e.g. for a PR comment")
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -73,7 +75,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		}
 	}
 
-	md := mdReport{Base: *base, Budget: *budget, Count: *count, Reasons: map[string]string{}}
+	md := mdReport{Base: *base, Budget: *budget, Count: *count, Reasons: map[string]string{}, OnBase: map[string]basecheck.Outcome{}}
 	writeMD := func() bool {
 		if *markdown == "" {
 			return true
@@ -145,12 +147,20 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "flakegate:", err)
 		return 2
 	}
+	if *baseCheck && md.Base != "" && err == nil {
+		err = checkBase(ctx, stdout, *base, results, *budget, bins, md.OnBase)
+	}
 
 	code := 0
 	tw := tabwriter.NewWriter(stdout, 0, 0, 2, ' ', 0)
 	for _, r := range results {
-		fmt.Fprintf(tw, "%s\t%s\t%d/%d failed\t%s\t%s\n", r.Pkg, r.Name, r.Fails, r.Runs(), r.Status(), verdict(r))
-		if r.Fails > 0 && code == 0 {
+		o, checked := md.OnBase[r.Pkg+" "+r.Name]
+		v := verdict(r)
+		if checked {
+			v += "; " + o.String()
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%d/%d failed\t%s\t%s\n", r.Pkg, r.Name, r.Fails, r.Runs(), r.Status(), v)
+		if r.Fails > 0 && code == 0 && (!checked || o.Blames()) {
 			code = 1
 		}
 		if r.Err != "" {
@@ -166,7 +176,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	}
 	for _, r := range results {
 		if r.Fails > 0 || r.Err != "" || r.Leaked > 0 {
-			printDetails(stdout, r)
+			o, checked := md.OnBase[r.Pkg+" "+r.Name]
+			printDetails(stdout, r, o, checked)
 		}
 	}
 	for _, d := range md.Order {
@@ -229,9 +240,49 @@ func conditions(race, stress bool) []runner.Condition {
 	return cs
 }
 
-// printDetails explains a failing test: where it fails, what it printed, and how to replay it.
-func printDetails(w io.Writer, r runner.Result) {
+// checkBase reruns each test that failed on the merge base of base and HEAD,
+// splitting total between them, and records in onBase whether the branch made
+// it fail. If the base commit cannot be checked out, each failing test is
+// recorded as unchecked, so it still fails the run. It returns ctx's error if
+// the run was stopped.
+func checkBase(ctx context.Context, stdout io.Writer, base string, results []runner.Result, total time.Duration, bins *runner.Binaries, onBase map[string]basecheck.Outcome) error {
+	var failing []runner.Result
+	for _, r := range results {
+		if r.Fails > 0 && r.Err == "" {
+			failing = append(failing, r)
+		}
+	}
+	if len(failing) == 0 {
+		return nil
+	}
+	wt, err := basecheck.Open(ctx, ".", base)
+	if err != nil {
+		for _, r := range failing {
+			onBase[r.Pkg+" "+r.Name] = basecheck.Outcome{Kind: basecheck.Unchecked, Commit: base, Err: err.Error()}
+		}
+		return ctx.Err()
+	}
+	defer wt.Close()
+	fmt.Fprintf(stdout, "rerunning %s on base %s, to see if it failed before this change\n\n", plural(len(failing), "failing test"), wt.Commit)
+	deadline := time.Now().Add(total)
+	for i, r := range failing {
+		share := time.Until(deadline) / time.Duration(len(failing)-i)
+		o := wt.Check(ctx, r, share, bins)
+		if ctx.Err() != nil {
+			return ctx.Err() // an interrupted check says nothing about base
+		}
+		onBase[r.Pkg+" "+r.Name] = o
+	}
+	return nil
+}
+
+// printDetails explains a failing test: where it fails, what it printed, how
+// to replay it, and, if it was checked, whether it failed before this change.
+func printDetails(w io.Writer, r runner.Result, onBase basecheck.Outcome, checked bool) {
 	fmt.Fprintf(w, "\n%s %s\n", r.Name, r.Status())
+	if checked {
+		fmt.Fprintf(w, "  compared with base: %s\n", onBase)
+	}
 	if r.Err != "" {
 		fmt.Fprintln(w, "  could not finish running it:")
 		for _, l := range strings.Split(strings.TrimSpace(r.Err), "\n") {

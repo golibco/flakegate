@@ -3,6 +3,9 @@ package main
 import (
 	"bytes"
 	"context"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -81,5 +84,82 @@ func TestRunReportsOrderDeps(t *testing.T) {
 	code = run(context.Background(), []string{"-pkg", "./internal/runner/testdata/order", "-test", "TestVictim", "-budget", "3s", "-order=false"}, &out, &errOut)
 	if code != 0 || strings.Contains(out.String(), "test order") {
 		t.Errorf("-order=false: code %d, output:\n%s", code, out.String())
+	}
+}
+
+// A test that already fails on the base branch is reported but does not fail
+// the run; one the branch breaks does. -base-check=false blames both.
+func TestRunComparesWithBase(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not installed")
+	}
+	for k, v := range map[string]string{
+		"GIT_CONFIG_GLOBAL": os.DevNull, "GIT_CONFIG_SYSTEM": os.DevNull,
+		"GIT_AUTHOR_NAME": "test", "GIT_AUTHOR_EMAIL": "test@example.com",
+		"GIT_COMMITTER_NAME": "test", "GIT_COMMITTER_EMAIL": "test@example.com",
+	} {
+		t.Setenv(k, v)
+	}
+	repo := t.TempDir()
+	git := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repo
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	commit := func(msg string, files map[string]string) {
+		t.Helper()
+		for path, content := range files {
+			full := filepath.Join(repo, path)
+			if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		git("add", ".")
+		git("commit", "-q", "-m", msg)
+	}
+	testFile := func(old, fixed string) string {
+		return "package a\n\nimport \"testing\"\n\nfunc TestOld(t *testing.T) {\n\t" + old + "\n}\n\nfunc TestFixed(t *testing.T) {\n\t" + fixed + "\n}\n"
+	}
+	git("init", "-q", "-b", "main")
+	commit("main", map[string]string{
+		"go.mod":      "module example.com/demo\n\ngo 1.26\n",
+		"a/a_test.go": testFile(`t.Fatal("broken on main")`, ``),
+	})
+	git("checkout", "-q", "-b", "branch")
+	t.Chdir(repo)
+	args := []string{"-base", "main", "-budget", "6s", "-order=false", "-stress=false", "-leaks=false"}
+
+	// The branch touches TestOld, which already failed on main.
+	commit("touch TestOld", map[string]string{"a/a_test.go": testFile(`t.Fatal("broken on main, still")`, ``)})
+	var out, errOut bytes.Buffer
+	md := filepath.Join(t.TempDir(), "report.md")
+	code := run(context.Background(), append(args, "-markdown", md), &out, &errOut)
+	if code != 0 || !strings.Contains(out.String(), "fails as often on base") {
+		t.Errorf("only TestOld affected: code %d, want 0 and TestOld failing as often on base; stdout:\n%s\nstderr: %s", code, out.String(), errOut.String())
+	}
+	if report, _ := os.ReadFile(md); !strings.Contains(string(report), "none made flaky by this change (1 more failed as often before this change)") {
+		t.Errorf("report does not say the failure came before this change:\n%s", report)
+	}
+
+	// Now the branch also breaks TestFixed, which passed on main.
+	commit("break TestFixed", map[string]string{"a/a_test.go": testFile(`t.Fatal("broken on main, still")`, `t.Fatal("broken by the branch")`)})
+	out.Reset()
+	code = run(context.Background(), args, &out, &errOut)
+	if code != 1 || !strings.Contains(out.String(), "never failed on base") {
+		t.Errorf("TestFixed broken: code %d, want 1 and TestFixed never failing on base; stdout:\n%s\nstderr: %s", code, out.String(), errOut.String())
+	}
+
+	// Without the check, the old failure fails the run too.
+	git("reset", "-q", "--hard", "HEAD~1")
+	out.Reset()
+	code = run(context.Background(), append(args, "-base-check=false"), &out, &errOut)
+	if code != 1 || strings.Contains(out.String(), "on base") {
+		t.Errorf("-base-check=false: code %d, want 1 and no base check; stdout:\n%s", code, out.String())
 	}
 }

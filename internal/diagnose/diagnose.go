@@ -144,13 +144,13 @@ func compare(tallies []runner.Tally) (parallelOnly, serialOnly, worseUnderStress
 			calm.Fails += t.Fails
 		}
 	}
-	if one.Fails == 0 && worse(many, one) {
+	if one.Fails == 0 && Worse(many, one) {
 		parallelOnly = fmt.Sprintf("fails only with several CPUs (%d/%d) and never with one (0/%d)", many.Fails, runs(many), runs(one))
 	}
-	if many.Fails == 0 && worse(one, many) {
+	if many.Fails == 0 && Worse(one, many) {
 		serialOnly = fmt.Sprintf("fails only with one CPU (%d/%d) and never with several (0/%d)", one.Fails, runs(one), runs(many))
 	}
-	if worse(stressed, calm) {
+	if Worse(stressed, calm) {
 		worseUnderStress = fmt.Sprintf("fails more while the CPUs are busy (%d/%d vs %d/%d)", stressed.Fails, runs(stressed), calm.Fails, runs(calm))
 	}
 	return parallelOnly, serialOnly, worseUnderStress
@@ -160,10 +160,10 @@ func runs(t runner.Tally) int { return t.Passes + t.Fails }
 
 func rate(t runner.Tally) float64 { return float64(t.Fails) / float64(max(runs(t), 1)) }
 
-// worse reports whether a fails clearly more often than b: at least twice
+// Worse reports whether a fails clearly more often than b: at least twice
 // the rate, and so much more that if b really failed as often as a, seeing
 // b's few failures would have a chance under 5% (a one-sided binomial test).
-func worse(a, b runner.Tally) bool {
+func Worse(a, b runner.Tally) bool {
 	if a.Fails < 2 || runs(b) == 0 || rate(a) < 2*rate(b) {
 		return false
 	}

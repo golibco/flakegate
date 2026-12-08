@@ -116,6 +116,6 @@ runs:
           exit 1
         fi
         if [ "$RESULT" = flaky ] && [ "$FAIL_ON_FLAKY" = true ]; then
-          echo "::error::a test affected by this pull request failed at least once; see the report"
+          echo "::error::a test affected by this pull request fails, and did not fail as often before it; see the report"
           exit 1
         fi
