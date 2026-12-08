@@ -5,6 +5,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/golibco/flakegate/internal/basecheck"
 	"github.com/golibco/flakegate/internal/diagnose"
 	"github.com/golibco/flakegate/internal/runner"
 )
@@ -20,7 +21,8 @@ type mdReport struct {
 	Count   int               // fixed runs per test; 0 when the budget was used
 	Reasons map[string]string // "pkg name" -> why the test was picked
 	Results []runner.Result
-	Order   []runner.OrderDep // tests that fail after another test
+	Order   []runner.OrderDep            // tests that fail after another test
+	OnBase  map[string]basecheck.Outcome // "pkg name" -> the failing test rerun on the base commit
 	Elapsed time.Duration
 	Stopped string // why the run ended before every test was checked; empty if it did not
 }
@@ -34,10 +36,14 @@ func (m mdReport) String() string {
 		return b.String()
 	}
 
-	bad, skipped, errored, leaking := 0, 0, 0, 0
+	bad, already, skipped, errored, leaking := 0, 0, 0, 0, 0
 	for _, r := range m.Results {
 		if r.Fails > 0 {
-			bad++
+			if o, ok := m.OnBase[r.Pkg+" "+r.Name]; ok && !o.Blames() {
+				already++
+			} else {
+				bad++
+			}
 		}
 		if r.Leaked > 0 {
 			leaking++
@@ -50,6 +56,9 @@ func (m mdReport) String() string {
 		}
 	}
 	var notes []string
+	if already > 0 {
+		notes = append(notes, fmt.Sprintf("%d more failed as often before this change", already))
+	}
 	if errored > 0 {
 		notes = append(notes, fmt.Sprintf("%d could not be run", errored))
 	}
@@ -77,6 +86,8 @@ func (m mdReport) String() string {
 	case bad > 0:
 		note = order + note
 		fmt.Fprintf(&b, "### Flake check: %d of %s failed at least once%s\n\n", bad, plural(len(m.Results), "test"), note)
+	case already > 0:
+		fmt.Fprintf(&b, "### Flake check: %s, none made flaky by this change%s\n\n", plural(len(m.Results), "test"), note)
 	case note != "":
 		fmt.Fprintf(&b, "### Flake check: %s, none failed%s\n\n", plural(len(m.Results), "test"), note)
 	default:
@@ -93,13 +104,17 @@ func (m mdReport) String() string {
 		b.WriteString("| Test | Package | Failed runs | Result |\n| --- | --- | --- | --- |\n")
 	}
 	for _, r := range sortedBad(m.Results) {
+		o, checked := m.OnBase[r.Pkg+" "+r.Name]
 		result := cell(r.Status() + ": " + verdict(r))
-		if r.Fails > 0 || r.Err != "" {
+		if (r.Fails > 0 && (!checked || o.Blames())) || r.Err != "" {
 			result = "**" + result + "**"
 		}
 		if r.Fails > 0 {
 			if d, ok := diagnose.Explain(r); ok && d.Cause != "unknown" {
 				result += ", likely " + d.Cause
+			}
+			if checked {
+				result += "; " + cell(o.String())
 			}
 		}
 		cells := []string{"`" + r.Name + "`", "`" + r.Pkg + "`"}
@@ -119,6 +134,9 @@ func (m mdReport) String() string {
 			what = "details"
 		}
 		fmt.Fprintf(&b, "\n<details><summary><code>%s</code> %s: %s</summary>\n\n", r.Name, r.Status(), what)
+		if o, ok := m.OnBase[r.Pkg+" "+r.Name]; ok {
+			b.WriteString("**Compared with base:** " + cell(o.String()) + ".\n\n")
+		}
 		if r.Err != "" {
 			b.WriteString("Could not finish running it:\n\n```text\n" + strings.TrimSpace(r.Err) + "\n```\n\n")
 		}
