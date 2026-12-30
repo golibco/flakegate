@@ -48,7 +48,7 @@ func Explain(r runner.Result) (Diagnosis, bool) {
 	}
 	text := strings.Join(r.FirstFailure, "\n")
 	var cond []string // what the run conditions show
-	parallelOnly, serialOnly, worseUnderStress, worseWithShortWaits, worseShaken := compare(r.Tallies)
+	parallelOnly, serialOnly, worseUnderStress, worseWithShortWaits, worseShaken, worseSideBySide := compare(r.Tallies)
 	if parallelOnly != "" {
 		cond = append(cond, parallelOnly)
 	}
@@ -64,6 +64,9 @@ func Explain(r runner.Result) (Diagnosis, bool) {
 	if worseShaken != "" {
 		cond = append(cond, worseShaken)
 	}
+	if worseSideBySide != "" {
+		cond = append(cond, worseSideBySide)
+	}
 	leaked := ""
 	if r.Leaked > 0 {
 		leaked = fmt.Sprintf("it leaves goroutines running after it ends (%d after %d runs)", r.Leaked, r.LeakRuns)
@@ -76,6 +79,12 @@ func Explain(r runner.Result) (Diagnosis, bool) {
 			Cause:    "data race",
 			Advice:   "two goroutines use the same variable without synchronization; the race report shows both stacks",
 			Evidence: append([]string{"the race detector reported a race"}, cond...),
+		}, true
+	case worseSideBySide != "":
+		return Diagnosis{
+			Cause:    "shared resource",
+			Advice:   "copies of the test running at once collide, as they do when CI runs several jobs on one machine; it uses a fixed port, file, directory or database name: use a port chosen by the OS (\":0\"), t.TempDir, or a name unique to the run",
+			Evidence: cond,
 		}, true
 	case exhaustedWords.MatchString(text):
 		return Diagnosis{
@@ -135,14 +144,16 @@ func Explain(r runner.Result) (Diagnosis, bool) {
 
 // compare looks for failures concentrated in some conditions: only with many
 // CPUs, only with one CPU, more under CPU stress, more with the test's waits
-// cut short, or more with the timing between goroutines shaken.
-func compare(tallies []runner.Tally) (parallelOnly, serialOnly, worseUnderStress, worseWithShortWaits, worseShaken string) {
-	var one, many, calm, stressed, plain, short, shaken runner.Tally
+// cut short, more with the timing between goroutines shaken, or more with
+// copies of it running side by side.
+func compare(tallies []runner.Tally) (parallelOnly, serialOnly, worseUnderStress, worseWithShortWaits, worseShaken, worseSideBySide string) {
+	var one, many, calm, stressed, plain, short, shaken, copies runner.Tally
 	for _, t := range tallies {
 		if t.Race {
 			continue // race runs are slow and few; compare the others
 		}
-		// Runs with rewritten code are compared only with runs without it.
+		// Runs with rewritten code or side by side copies are compared only
+		// with plain runs.
 		if t.Waits > 1 {
 			short.Passes += t.Passes
 			short.Fails += t.Fails
@@ -151,7 +162,11 @@ func compare(tallies []runner.Tally) (parallelOnly, serialOnly, worseUnderStress
 			shaken.Passes += t.Passes
 			shaken.Fails += t.Fails
 		}
-		if t.Waits > 1 || t.Shake {
+		if t.Copies > 1 {
+			copies.Passes += t.Passes
+			copies.Fails += t.Fails
+		}
+		if t.Waits > 1 || t.Shake || t.Copies > 1 {
 			continue
 		}
 		plain.Passes += t.Passes
@@ -186,7 +201,10 @@ func compare(tallies []runner.Tally) (parallelOnly, serialOnly, worseUnderStress
 	if Worse(shaken, plain) {
 		worseShaken = fmt.Sprintf("fails more with the timing between goroutines shaken (%d/%d vs %d/%d)", shaken.Fails, runs(shaken), plain.Fails, runs(plain))
 	}
-	return parallelOnly, serialOnly, worseUnderStress, worseWithShortWaits, worseShaken
+	if Worse(copies, plain) {
+		worseSideBySide = fmt.Sprintf("fails more with copies of it running side by side (%d/%d vs %d/%d)", copies.Fails, runs(copies), plain.Fails, runs(plain))
+	}
+	return parallelOnly, serialOnly, worseUnderStress, worseWithShortWaits, worseShaken, worseSideBySide
 }
 
 func runs(t runner.Tally) int { return t.Passes + t.Fails }

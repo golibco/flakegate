@@ -49,6 +49,15 @@ func TestExplain(t *testing.T) {
 			evidence: "fails more with the timing between goroutines shaken (30/90 vs 0/100)",
 		},
 		{
+			name: "fails with copies side by side",
+			r: runner.Result{Passes: 100, Fails: 40, FirstFailure: []string{"x_test.go:5: listen tcp 127.0.0.1:8080: bind: address already in use"}, Tallies: []runner.Tally{
+				tally(1, false, 50, 0), tally(8, false, 50, 0),
+				{Condition: runner.Condition{CPU: 8, Copies: 4}, Passes: 0, Fails: 40},
+			}},
+			cause:    "shared resource",
+			evidence: "fails more with copies of it running side by side (40/40 vs 0/100)",
+		},
+		{
 			name:     "context deadline",
 			r:        runner.Result{Passes: 9, Fails: 1, FirstFailure: []string{"x_test.go:5: context deadline exceeded"}},
 			cause:    "async wait",
