@@ -10,11 +10,13 @@ import (
 
 var errTimeout = errors.New("fetch timed out")
 
-// Fetch waits up to timeout for a worker that takes 0–11 ms.
+// Fetch waits up to timeout for a worker. One call in 10 the worker is slow.
 func Fetch(timeout time.Duration) error {
 	done := make(chan struct{})
 	go func() {
-		time.Sleep(time.Duration(rand.IntN(12)) * time.Millisecond)
+		if rand.IntN(10) == 0 {
+			time.Sleep(200 * time.Millisecond)
+		}
 		close(done)
 	}()
 	select {
