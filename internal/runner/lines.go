@@ -202,12 +202,13 @@ func compareRuns(fails, passes []map[string]bool) []Line {
 		}
 		return out[i].Line < out[j].Line
 	})
-	// Lines of one straight run of code split the same way; keep the first of each.
+	// Blocks on next lines that split the same way are one stretch of code;
+	// keep the first. Blocks further apart are often different branches.
 	var kept []Line
 	for _, l := range out {
 		dup := false
 		for _, k := range kept {
-			if k.File == l.File && k.InFails == l.InFails && k.InPasses == l.InPasses && abs(k.Line-l.Line) <= 3 {
+			if k.File == l.File && k.InFails == l.InFails && k.InPasses == l.InPasses && abs(k.Line-l.Line) <= 1 {
 				dup = true
 				break
 			}
