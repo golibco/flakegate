@@ -23,7 +23,7 @@ import (
 // numbers in failures still match the user's files.
 
 // rewrites reports whether c changes the code the test runs.
-func (c Condition) rewrites() bool { return c.Waits > 1 }
+func (c Condition) rewrites() bool { return c.Waits > 1 || c.Shake }
 
 // edit inserts text at a byte offset in a file.
 type edit struct {
@@ -47,8 +47,8 @@ func applyEdits(src []byte, edits []edit) []byte {
 
 // listedPkg is what go list says about a package's files.
 type listedPkg struct {
-	Dir, Name                 string
-	TestGoFiles, XTestGoFiles []string
+	Dir, Name                          string
+	GoFiles, TestGoFiles, XTestGoFiles []string
 }
 
 // rewrite returns, for the overlay, the files of pkg that condition c
@@ -57,13 +57,21 @@ type listedPkg struct {
 // when its test files have no waits to cut. Worked out once per package and
 // condition.
 func (b *Binaries) rewrite(ctx context.Context, dir, pkg string, c Condition) (map[string]string, error) {
+	return b.rewriteFiles(ctx, dir, pkg, c, false)
+}
+
+// rewriteFiles is rewrite, and with testOnly it leaves the package's own
+// files alone and rewrites only its test files. A coverage build needs that:
+// go test -cover reads the package's own files from disk, not the overlay
+// (as of Go 1.26), so it would compile the original code and miss the helpers.
+func (b *Binaries) rewriteFiles(ctx context.Context, dir, pkg string, c Condition, testOnly bool) (map[string]string, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	key := rewriteKey{dir, pkg, c.Waits}
+	key := rewriteKey{dir, pkg, c.Waits, c.Shake, testOnly}
 	if r, ok := b.rewritten[key]; ok {
 		return r.files, r.err
 	}
-	files, err := b.newRewrite(ctx, dir, pkg, c)
+	files, err := b.newRewrite(ctx, dir, pkg, c, testOnly)
 	if ctx.Err() == nil { // a cancelled go list says nothing about the package
 		b.rewritten[key] = rewriteResult{files, err}
 	}
@@ -73,6 +81,8 @@ func (b *Binaries) rewrite(ctx context.Context, dir, pkg string, c Condition) (m
 type rewriteKey struct {
 	dir, pkg string
 	waits    int
+	shake    bool
+	testOnly bool
 }
 
 type rewriteResult struct {
@@ -80,11 +90,11 @@ type rewriteResult struct {
 	err   error
 }
 
-func (b *Binaries) newRewrite(ctx context.Context, dir, pkg string, c Condition) (map[string]string, error) {
+func (b *Binaries) newRewrite(ctx context.Context, dir, pkg string, c Condition, testOnly bool) (map[string]string, error) {
 	if err := b.makeDir(); err != nil {
 		return nil, err
 	}
-	out, err := goCmd(ctx, dir, "list", "-json=Dir,Name,TestGoFiles,XTestGoFiles", pkg)
+	out, err := goCmd(ctx, dir, "list", "-json=Dir,Name,GoFiles,TestGoFiles,XTestGoFiles", pkg)
 	if err != nil {
 		return nil, fmt.Errorf("go list %s: %v\n%s", pkg, err, out)
 	}
@@ -94,10 +104,20 @@ func (b *Binaries) newRewrite(ctx context.Context, dir, pkg string, c Condition)
 	}
 	files := map[string]string{}
 	helpers := map[string]bool{} // package names that need the helpers
-	for _, group := range []struct {
+	nonTest := false             // a file of the package itself, not its tests, was rewritten
+	groups := []struct {
 		names []string
 		pkg   string
-	}{{p.TestGoFiles, p.Name}, {p.XTestGoFiles, p.Name + "_test"}} {
+		test  bool
+	}{{p.TestGoFiles, p.Name, true}, {p.XTestGoFiles, p.Name + "_test", true}}
+	if c.Shake && !testOnly { // the timing between goroutines is mostly in the code under test
+		groups = append(groups, struct {
+			names []string
+			pkg   string
+			test  bool
+		}{p.GoFiles, p.Name, false})
+	}
+	for _, group := range groups {
 		for _, name := range group.names {
 			path := filepath.Join(p.Dir, name)
 			src, err := os.ReadFile(path)
@@ -110,8 +130,11 @@ func (b *Binaries) newRewrite(ctx context.Context, dir, pkg string, c Condition)
 				return nil, err
 			}
 			var edits []edit
-			if c.Waits > 1 {
+			if c.Waits > 1 && group.test { // the test's waits, not the code's own timeouts
 				edits = append(edits, waitEdits(fset, f)...)
+			}
+			if c.Shake {
+				edits = append(edits, shakeEdits(fset, f)...)
 			}
 			if len(edits) == 0 {
 				continue
@@ -122,6 +145,7 @@ func (b *Binaries) newRewrite(ctx context.Context, dir, pkg string, c Condition)
 			}
 			files[path] = copyPath
 			helpers[group.pkg] = true
+			nonTest = nonTest || !group.test
 		}
 	}
 	for name := range helpers {
@@ -129,18 +153,23 @@ func (b *Binaries) newRewrite(ctx context.Context, dir, pkg string, c Condition)
 		if err != nil {
 			return nil, err
 		}
-		files[filepath.Join(p.Dir, "zz_flakegate_"+strings.TrimSuffix(name, "_test")+helperSuffix(name))] = copyPath
+		files[filepath.Join(p.Dir, helperName(name, nonTest))] = copyPath
 	}
 	return files, nil
 }
 
-// helperSuffix names the helper file of a package: an external test package
-// (name_test) needs its own, in a _test.go file like its other files.
-func helperSuffix(name string) string {
-	if strings.HasSuffix(name, "_test") {
-		return "_x_test.go"
+// helperName names the helper file of package name. An external test package
+// (name_test) needs its own, in a _test.go file like its other files. The
+// package's own helper is a _test.go file unless a file of the package itself
+// calls it.
+func helperName(name string, nonTest bool) string {
+	switch {
+	case strings.HasSuffix(name, "_test"):
+		return "zz_flakegate_" + strings.TrimSuffix(name, "_test") + "_x_test.go"
+	case nonTest:
+		return "zz_flakegate_" + name + ".go"
 	}
-	return "_test.go"
+	return "zz_flakegate_" + name + "_test.go"
 }
 
 // helperFile is the Go file, in package name, that defines the functions the
@@ -149,10 +178,22 @@ func helperSuffix(name string) string {
 func helperFile(name string, c Condition) string {
 	var b strings.Builder
 	b.WriteString("// Code generated by flakegate to bring out flaky tests. DO NOT EDIT.\n\npackage " + name + "\n\n")
-	b.WriteString("import flakegatetime \"time\"\n\n")
+	b.WriteString("import (\n\tflakegatetime \"time\"\n")
+	if c.Shake {
+		b.WriteString("\tflakegaterand \"math/rand/v2\"\n\tflakegateruntime \"runtime\"\n")
+	}
+	b.WriteString(")\n\nvar _ = flakegatetime.Second\n")
 	if c.Waits > 1 {
-		fmt.Fprintf(&b, "// %s cuts a wait in a test to 1/%d of its time.\n", waitFunc, c.Waits)
+		fmt.Fprintf(&b, "\n// %s cuts a wait in a test to 1/%d of its time.\n", waitFunc, c.Waits)
 		fmt.Fprintf(&b, "func %s(d flakegatetime.Duration) flakegatetime.Duration { return d / %d }\n", waitFunc, c.Waits)
+	}
+	if c.Shake {
+		fmt.Fprintf(&b, "\n// %s varies the timing where goroutines meet: one call in 5 yields the\n", shakeFunc)
+		b.WriteString("// CPU to other goroutines, and one in 50 sleeps up to a millisecond.\n")
+		fmt.Fprintf(&b, "func %s() {\n", shakeFunc)
+		b.WriteString("\tswitch n := flakegaterand.IntN(100); {\n\tcase n < 2:\n")
+		b.WriteString("\t\tflakegatetime.Sleep(flakegatetime.Duration(flakegaterand.IntN(1000)) * flakegatetime.Microsecond)\n")
+		b.WriteString("\tcase n < 22:\n\t\tflakegateruntime.Gosched()\n\t}\n}\n")
 	}
 	return b.String()
 }

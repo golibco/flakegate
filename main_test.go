@@ -207,3 +207,18 @@ func TestRunReportsShortWaits(t *testing.T) {
 		t.Errorf("-count 20 -cpu 2 -waits 4: code %d, want 1 and a repro with %q; stdout:\n%s", code, want, out.String())
 	}
 }
+
+// A check-then-act bug between goroutines that plain reruns do not show is
+// caught by shaking the timing where they meet.
+func TestRunReportsShake(t *testing.T) {
+	var out, errOut bytes.Buffer
+	code := run(context.Background(), []string{"-pkg", "./internal/runner/testdata/shake", "-test", "TestComputesOnce", "-budget", "6s", "-order=false", "-lines=false"}, &out, &errOut)
+	for _, want := range []string{"likely cause: concurrency", "fails more with the timing between goroutines shaken", ",shake ", "-shake"} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("output missing %q:\n%s", want, out.String())
+		}
+	}
+	if code != 1 {
+		t.Errorf("code %d, want 1; stderr %s", code, errOut.String())
+	}
+}

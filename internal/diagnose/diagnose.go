@@ -48,7 +48,7 @@ func Explain(r runner.Result) (Diagnosis, bool) {
 	}
 	text := strings.Join(r.FirstFailure, "\n")
 	var cond []string // what the run conditions show
-	parallelOnly, serialOnly, worseUnderStress, worseWithShortWaits := compare(r.Tallies)
+	parallelOnly, serialOnly, worseUnderStress, worseWithShortWaits, worseShaken := compare(r.Tallies)
 	if parallelOnly != "" {
 		cond = append(cond, parallelOnly)
 	}
@@ -60,6 +60,9 @@ func Explain(r runner.Result) (Diagnosis, bool) {
 	}
 	if worseWithShortWaits != "" {
 		cond = append(cond, worseWithShortWaits)
+	}
+	if worseShaken != "" {
+		cond = append(cond, worseShaken)
 	}
 	leaked := ""
 	if r.Leaked > 0 {
@@ -98,7 +101,7 @@ func Explain(r runner.Result) (Diagnosis, bool) {
 			Advice:   "the test waits a fixed time for work done elsewhere, and fails when that time is shorter, as on a slower machine; wait for a signal (channel, WaitGroup) or poll with a longer deadline",
 			Evidence: cond,
 		}, true
-	case parallelOnly != "" || serialOnly != "":
+	case worseShaken != "" || parallelOnly != "" || serialOnly != "":
 		return Diagnosis{
 			Cause:    "concurrency",
 			Advice:   "the result depends on how goroutines are scheduled; look for unsynchronized ordering between goroutines",
@@ -131,18 +134,24 @@ func Explain(r runner.Result) (Diagnosis, bool) {
 }
 
 // compare looks for failures concentrated in some conditions: only with many
-// CPUs, only with one CPU, more under CPU stress, or more with the test's
-// waits cut short.
-func compare(tallies []runner.Tally) (parallelOnly, serialOnly, worseUnderStress, worseWithShortWaits string) {
-	var one, many, calm, stressed, plain, short runner.Tally
+// CPUs, only with one CPU, more under CPU stress, more with the test's waits
+// cut short, or more with the timing between goroutines shaken.
+func compare(tallies []runner.Tally) (parallelOnly, serialOnly, worseUnderStress, worseWithShortWaits, worseShaken string) {
+	var one, many, calm, stressed, plain, short, shaken runner.Tally
 	for _, t := range tallies {
 		if t.Race {
 			continue // race runs are slow and few; compare the others
 		}
+		// Runs with rewritten code are compared only with runs without it.
 		if t.Waits > 1 {
-			// Runs with rewritten code are compared only with runs without it.
 			short.Passes += t.Passes
 			short.Fails += t.Fails
+		}
+		if t.Shake {
+			shaken.Passes += t.Passes
+			shaken.Fails += t.Fails
+		}
+		if t.Waits > 1 || t.Shake {
 			continue
 		}
 		plain.Passes += t.Passes
@@ -174,7 +183,10 @@ func compare(tallies []runner.Tally) (parallelOnly, serialOnly, worseUnderStress
 	if Worse(short, plain) {
 		worseWithShortWaits = fmt.Sprintf("fails more with its waits cut short (%d/%d vs %d/%d)", short.Fails, runs(short), plain.Fails, runs(plain))
 	}
-	return parallelOnly, serialOnly, worseUnderStress, worseWithShortWaits
+	if Worse(shaken, plain) {
+		worseShaken = fmt.Sprintf("fails more with the timing between goroutines shaken (%d/%d vs %d/%d)", shaken.Fails, runs(shaken), plain.Fails, runs(plain))
+	}
+	return parallelOnly, serialOnly, worseUnderStress, worseWithShortWaits, worseShaken
 }
 
 func runs(t runner.Tally) int { return t.Passes + t.Fails }

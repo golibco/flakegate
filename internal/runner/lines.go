@@ -84,8 +84,8 @@ func Lines(ctx context.Context, t Target, cond Condition, share time.Duration, b
 		return nil, err
 	}
 	bd := build{race: cond.Race, coverPkg: strings.Join(mod.paths, ",")}
-	if cond.rewrites() { // run the code the test failed with
-		files, err := bins.rewrite(ctx, t.Dir, pkg, cond)
+	if cond.rewrites() { // run the code the test failed with, as far as coverage allows
+		files, err := bins.rewriteFiles(ctx, t.Dir, pkg, cond, true)
 		if err != nil {
 			return nil, err
 		}

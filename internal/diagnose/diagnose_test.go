@@ -40,6 +40,15 @@ func TestExplain(t *testing.T) {
 			evidence: "fails more with its waits cut short (20/60 vs 0/100)",
 		},
 		{
+			name: "fails with the timing between goroutines shaken",
+			r: runner.Result{Passes: 160, Fails: 30, FirstFailure: []string{"x_test.go:5: computed 2 times, want once"}, Tallies: []runner.Tally{
+				tally(1, false, 50, 0), tally(8, false, 50, 0),
+				{Condition: runner.Condition{CPU: 8, Shake: true}, Passes: 60, Fails: 30},
+			}},
+			cause:    "concurrency",
+			evidence: "fails more with the timing between goroutines shaken (30/90 vs 0/100)",
+		},
+		{
 			name:     "context deadline",
 			r:        runner.Result{Passes: 9, Fails: 1, FirstFailure: []string{"x_test.go:5: context deadline exceeded"}},
 			cause:    "async wait",
