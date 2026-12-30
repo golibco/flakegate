@@ -142,3 +142,21 @@ func TestMarkdownReportOrder(t *testing.T) {
 		}
 	}
 }
+
+func TestMarkdownReportLines(t *testing.T) {
+	m := mdReport{
+		Results: []runner.Result{{Pkg: "./orders", Name: "TestCheckout", Passes: 90, Fails: 10}},
+		Lines: map[string][]runner.Line{"./orders TestCheckout": {
+			{File: "orders/worker.go", Line: 23, Code: "case <-time.After(timeout):", Fails: 10, InFails: 10, Passes: 90, InPasses: 0},
+		}},
+	}
+	got := m.String()
+	for _, want := range []string{
+		"Code that runs differently when it fails:",
+		"| `orders/worker.go:23` | `case <-time.After(timeout):` | 10/10 | 0/90 |",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("report missing %q\n\n%s", want, got)
+		}
+	}
+}

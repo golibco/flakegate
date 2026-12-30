@@ -206,7 +206,7 @@ func Run(ctx context.Context, opts Options) ([]Result, error) {
 	}
 	var cmd *exec.Cmd
 	if opts.Binaries != nil {
-		bin, test2json, err := opts.Binaries.get(ctx, opts.Dir, pkg, overlay, opts.Condition.Race)
+		bin, test2json, err := opts.Binaries.get(ctx, opts.Dir, pkg, build{overlay: overlay, race: opts.Condition.Race})
 		if err != nil {
 			return nil, err
 		}

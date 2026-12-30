@@ -70,6 +70,7 @@ Common options:
 | `-race` | Also run with Go's race detector |
 | `-leaks=false` | Don't report goroutines tests leave running |
 | `-order=false` | Don't look for tests that fail after another test |
+| `-lines=false` | Don't show the code that runs only when a flaky test fails |
 | `-base-check=false` | Don't rerun failing tests on the base branch; any failure fails the run |
 | `-test TestA,TestB -pkg ./orders` | Check these tests instead of finding them. A subtest is `TestA/case` |
 
@@ -112,6 +113,22 @@ goroutine is stuck and which test started it. Leaks don't change the exit
 code. The check adds a `TestMain` to the package while it runs, without
 changing your files, so packages with their own `TestMain` are not checked
 (use [goleak](https://github.com/uber-go/goleak) there).
+
+For each flaky test, flakegate also shows the code that runs when it fails
+and not when it passes. It reruns the test with coverage on, one run per
+process, and compares the lines the failing runs ran with those the passing
+runs ran. A line that runs in every failing run and no passing one is on the
+path to the failure, and is often its cause:
+
+```
+  code that runs differently when it fails:
+    orders/worker.go:23  case <-time.After(timeout):  (ran in 20/20 failing runs, 0/62 passing)
+    orders/worker.go:21  case <-done:  (ran in 0/20 failing runs, 62/62 passing)
+```
+
+This takes up to a quarter of the budget more, only when a test is flaky.
+Coverage covers the packages of your module that the test uses, not test
+files. Turn it off with `-lines=false`.
 
 When a test fails only while the CPUs are busy, its reproduce command starts
 with `flakegate stress --`, which runs any command while every CPU is kept
@@ -168,6 +185,10 @@ flakegate puts ideas from studies of flaky tests into one Go tool:
 - Keeping the CPUs busy to expose timing bugs comes from
   [Shake It! Detecting Flaky Tests Caused by Concurrency with Shaker](https://cin.ufpe.br/~damorim/publications/Silva_ETAL_ICSME20.pdf)
   (Silva et al., ICSME 2020).
+- Comparing the code that failing and passing runs ran is spectrum-based
+  fault localization, from
+  [Empirical Evaluation of the Tarantula Automatic Fault-Localization Technique](https://dl.acm.org/doi/10.1145/1101908.1101949)
+  (Jones and Harrold, ASE 2005), applied to the runs of one test.
 - How many runs it takes to trust a pass is discussed in
   [An Empirical Study of Flaky Tests in Python](https://arxiv.org/pdf/2101.09077)
   (Gruber et al., ICST 2021).

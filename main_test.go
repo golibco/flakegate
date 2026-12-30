@@ -163,3 +163,24 @@ func TestRunComparesWithBase(t *testing.T) {
 		t.Errorf("-base-check=false: code %d, want 1 and no base check; stdout:\n%s", code, out.String())
 	}
 }
+
+// A flaky test's report shows the code that runs only when it fails; -lines=false turns it off.
+func TestRunReportsLines(t *testing.T) {
+	args := []string{"-pkg", "./internal/runner/testdata/lines", "-test", "TestFetch", "-budget", "8s", "-order=false", "-stress=false"}
+	var out, errOut bytes.Buffer
+	code := run(context.Background(), args, &out, &errOut)
+	for _, want := range []string{"code that runs differently when it fails:", "internal/runner/testdata/lines/worker.go:23  case <-time.After(timeout):"} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("output missing %q:\n%s", want, out.String())
+		}
+	}
+	if code != 1 {
+		t.Errorf("code %d, want 1; stderr %s", code, errOut.String())
+	}
+
+	out.Reset()
+	run(context.Background(), append(args, "-lines=false"), &out, &errOut)
+	if strings.Contains(out.String(), "runs differently") {
+		t.Errorf("-lines=false still shows lines:\n%s", out.String())
+	}
+}
