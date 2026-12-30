@@ -48,7 +48,7 @@ func Explain(r runner.Result) (Diagnosis, bool) {
 	}
 	text := strings.Join(r.FirstFailure, "\n")
 	var cond []string // what the run conditions show
-	parallelOnly, serialOnly, worseUnderStress := compare(r.Tallies)
+	parallelOnly, serialOnly, worseUnderStress, worseWithShortWaits := compare(r.Tallies)
 	if parallelOnly != "" {
 		cond = append(cond, parallelOnly)
 	}
@@ -57,6 +57,9 @@ func Explain(r runner.Result) (Diagnosis, bool) {
 	}
 	if worseUnderStress != "" {
 		cond = append(cond, worseUnderStress)
+	}
+	if worseWithShortWaits != "" {
+		cond = append(cond, worseWithShortWaits)
 	}
 	leaked := ""
 	if r.Leaked > 0 {
@@ -88,6 +91,12 @@ func Explain(r runner.Result) (Diagnosis, bool) {
 			Cause:    "async wait",
 			Advice:   "the test waits a fixed time for work done elsewhere; wait for a signal (channel, WaitGroup) or poll with a longer deadline",
 			Evidence: append([]string{"the failure is a timeout (" + quote(timeoutWords.FindString(text)) + ")"}, cond...),
+		}, true
+	case worseWithShortWaits != "":
+		return Diagnosis{
+			Cause:    "async wait",
+			Advice:   "the test waits a fixed time for work done elsewhere, and fails when that time is shorter, as on a slower machine; wait for a signal (channel, WaitGroup) or poll with a longer deadline",
+			Evidence: cond,
 		}, true
 	case parallelOnly != "" || serialOnly != "":
 		return Diagnosis{
@@ -122,13 +131,22 @@ func Explain(r runner.Result) (Diagnosis, bool) {
 }
 
 // compare looks for failures concentrated in some conditions: only with many
-// CPUs, only with one CPU, or more under CPU stress.
-func compare(tallies []runner.Tally) (parallelOnly, serialOnly, worseUnderStress string) {
-	var one, many, calm, stressed runner.Tally
+// CPUs, only with one CPU, more under CPU stress, or more with the test's
+// waits cut short.
+func compare(tallies []runner.Tally) (parallelOnly, serialOnly, worseUnderStress, worseWithShortWaits string) {
+	var one, many, calm, stressed, plain, short runner.Tally
 	for _, t := range tallies {
 		if t.Race {
 			continue // race runs are slow and few; compare the others
 		}
+		if t.Waits > 1 {
+			// Runs with rewritten code are compared only with runs without it.
+			short.Passes += t.Passes
+			short.Fails += t.Fails
+			continue
+		}
+		plain.Passes += t.Passes
+		plain.Fails += t.Fails
 		if t.CPU == 1 {
 			one.Passes += t.Passes
 			one.Fails += t.Fails
@@ -153,7 +171,10 @@ func compare(tallies []runner.Tally) (parallelOnly, serialOnly, worseUnderStress
 	if Worse(stressed, calm) {
 		worseUnderStress = fmt.Sprintf("fails more while the CPUs are busy (%d/%d vs %d/%d)", stressed.Fails, runs(stressed), calm.Fails, runs(calm))
 	}
-	return parallelOnly, serialOnly, worseUnderStress
+	if Worse(short, plain) {
+		worseWithShortWaits = fmt.Sprintf("fails more with its waits cut short (%d/%d vs %d/%d)", short.Fails, runs(short), plain.Fails, runs(plain))
+	}
+	return parallelOnly, serialOnly, worseUnderStress, worseWithShortWaits
 }
 
 func runs(t runner.Tally) int { return t.Passes + t.Fails }

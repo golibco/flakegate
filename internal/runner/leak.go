@@ -36,8 +36,9 @@ type LeakCheck struct {
 }
 
 type leakSetup struct {
-	overlay string // path of the -overlay JSON file; "" if the package is not checked
-	skip    string // why the package is not checked
+	overlay string            // path of the -overlay JSON file; "" if the package is not checked
+	replace map[string]string // the files the overlay replaces, to merge it with another
+	skip    string            // why the package is not checked
 }
 
 // NewLeakCheck returns a LeakCheck with nothing set up yet.
@@ -111,9 +112,8 @@ func (l *LeakCheck) newSetup(ctx context.Context, dir, pkg string) (leakSetup, e
 	if err := os.WriteFile(src, []byte(leakTestMain(p.Name)), 0o644); err != nil {
 		return leakSetup{}, err
 	}
-	overlay, err := json.Marshal(map[string]map[string]string{
-		"Replace": {filepath.Join(p.Dir, "zz_flakegate_leak_test.go"): src},
-	})
+	replace := map[string]string{filepath.Join(p.Dir, "zz_flakegate_leak_test.go"): src}
+	overlay, err := json.Marshal(map[string]map[string]string{"Replace": replace})
 	if err != nil {
 		return leakSetup{}, err
 	}
@@ -121,7 +121,7 @@ func (l *LeakCheck) newSetup(ctx context.Context, dir, pkg string) (leakSetup, e
 	if err := os.WriteFile(path, overlay, 0o644); err != nil {
 		return leakSetup{}, err
 	}
-	return leakSetup{overlay: path}, nil
+	return leakSetup{overlay: path, replace: replace}, nil
 }
 
 // hasTestMain reports whether the Go file at path declares func TestMain.

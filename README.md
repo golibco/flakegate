@@ -18,8 +18,8 @@ ones are flaky.
    packages. Tests your change doesn't touch are skipped.
 2. **Runs them many times** within a time budget (1 minute by default). Fast
    tests get hundreds of runs, slow ones fewer. It switches between one CPU,
-   all CPUs, and all CPUs kept busy, because a busy machine brings out timing
-   bugs much sooner.
+   all CPUs, all CPUs kept busy, and the test's waits cut short, because a
+   busy or slow machine brings out timing bugs much sooner.
 3. **Checks the base branch.** Each test that failed is rerun on the commit
    your branch started from, under the same conditions. A test that fails
    about as often there is reported, but doesn't fail your branch: it was
@@ -70,6 +70,7 @@ Common options:
 | `-race` | Also run with Go's race detector |
 | `-leaks=false` | Don't report goroutines tests leave running |
 | `-order=false` | Don't look for tests that fail after another test |
+| `-waits 0` | Don't run tests with their waits cut short (default: cut to 1/4) |
 | `-lines=false` | Don't show the code that runs only when a flaky test fails |
 | `-base-check=false` | Don't rerun failing tests on the base branch; any failure fails the run |
 | `-test TestA,TestB -pkg ./orders` | Check these tests instead of finding them. A subtest is `TestA/case` |
@@ -129,6 +130,28 @@ path to the failure, and is often its cause:
 This takes up to a quarter of the budget more, only when a test is flaky.
 Coverage covers the packages of your module that the test uses, not test
 files. Turn it off with `-lines=false`.
+
+Some tests wait a fixed time for work done elsewhere, such as
+`time.Sleep(50 * time.Millisecond)` before checking a result. They pass on a
+fast laptop and fail on a busy CI machine. To catch them before CI does,
+flakegate also runs each test with every wait in its test files cut to a
+quarter of its time: the duration given to `time.Sleep`, `time.After`,
+`time.NewTimer`, `time.AfterFunc`, `context.WithTimeout` and testify's
+`Eventually`. A test that waits for a signal with a generous deadline still
+passes; one that only passes when the work is quick enough fails:
+
+```
+TestSleepsForWorker flaky
+  likely cause: async wait: fails more with its waits cut short (10/23 vs 0/39)
+  by condition: cpu=1 0/9 failed, cpu=10 0/17 failed, cpu=10,stress 0/13 failed, cpu=10,waits/4 10/23 failed
+  reproduce: flakegate -pkg ./orders -test 'TestSleepsForWorker' -count=20 -cpu=10 -waits=4
+```
+
+The waits are cut in a copy of the test files given to `go test -overlay`, so
+your files are not changed, and line numbers in failures still match them.
+Set the fraction with `-waits 8`, or turn it off with `-waits 0`. With
+`-count`, `-waits` and `-cpu` apply to every run, which is how the reproduce
+command replays the failure.
 
 When a test fails only while the CPUs are busy, its reproduce command starts
 with `flakegate stress --`, which runs any command while every CPU is kept

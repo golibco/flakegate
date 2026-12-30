@@ -184,3 +184,26 @@ func TestRunReportsLines(t *testing.T) {
 		t.Errorf("-lines=false still shows lines:\n%s", out.String())
 	}
 }
+
+// A test that waits a fixed time for work done elsewhere is caught by cutting
+// its waits short, and its reproduce command replays that with flakegate.
+func TestRunReportsShortWaits(t *testing.T) {
+	var out, errOut bytes.Buffer
+	code := run(context.Background(), []string{"-pkg", "./internal/runner/testdata/waits", "-test", "TestSleepsForWorker", "-budget", "6s", "-order=false", "-lines=false", "-stress=false"}, &out, &errOut)
+	for _, want := range []string{"likely cause: async wait", "fails more with its waits cut short", ",waits/4", "reproduce: flakegate -pkg ./internal/runner/testdata/waits -test 'TestSleepsForWorker'"} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("output missing %q:\n%s", want, out.String())
+		}
+	}
+	if code != 1 {
+		t.Errorf("code %d, want 1; stderr %s", code, errOut.String())
+	}
+
+	// The reproduce command's flags: -count with -waits and -cpu.
+	out.Reset()
+	code = run(context.Background(), []string{"-pkg", "./internal/runner/testdata/waits", "-test", "TestSleepsForWorker", "-count", "20", "-cpu", "2", "-waits", "4"}, &out, &errOut)
+	// It fails about a third of runs with waits/4, so 20 clean runs is about 1 in 3000.
+	if want := "-count=20 -cpu=2 -waits=4"; code != 1 || !strings.Contains(out.String(), want) {
+		t.Errorf("-count 20 -cpu 2 -waits 4: code %d, want 1 and a repro with %q; stdout:\n%s", code, want, out.String())
+	}
+}
