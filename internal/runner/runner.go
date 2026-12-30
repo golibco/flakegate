@@ -29,6 +29,11 @@ type Condition struct {
 	// of its time, to bring out tests that wait a fixed time for work done
 	// elsewhere. It needs Binaries.
 	Waits int
+	// Shake varies the timing where goroutines meet, in the test's package and
+	// its test files: before each channel operation, go statement and call of
+	// a sync method, it sometimes yields the CPU or sleeps briefly, to bring
+	// out orderings a test only rarely sees. It needs Binaries.
+	Shake bool
 }
 
 func (c Condition) String() string {
@@ -44,6 +49,9 @@ func (c Condition) String() string {
 	}
 	if c.Waits > 1 {
 		s += fmt.Sprintf(",waits/%d", c.Waits)
+	}
+	if c.Shake {
+		s += ",shake"
 	}
 	return s
 }
@@ -380,7 +388,13 @@ func repro(name string, opts Options, pkg, seed string) string {
 		if opts.Condition.Race {
 			parts = append(parts, "-race")
 		}
-		return strings.Join(append(parts, fmt.Sprintf("-waits=%d", opts.Condition.Waits)), " ")
+		if opts.Condition.Waits > 1 {
+			parts = append(parts, fmt.Sprintf("-waits=%d", opts.Condition.Waits))
+		}
+		if opts.Condition.Shake {
+			parts = append(parts, "-shake")
+		}
+		return strings.Join(parts, " ")
 	}
 	parts := []string{"go test", "-run '" + RunPattern([]string{name}) + "'", fmt.Sprintf("-count=%d", opts.Count)}
 	if opts.Condition.Stress {

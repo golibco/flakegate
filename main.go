@@ -57,6 +57,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	race := fs.Bool("race", false, "also run under the race detector (slower; needs cgo)")
 	stress := fs.Bool("stress", true, "also run while every CPU is kept busy, to expose timing bugs")
 	waits := fs.Int("waits", 4, "also run with each wait in the test files (time.Sleep, time.After, context.WithTimeout, testify's Eventually) cut to 1/N of its time, to find tests that wait a fixed time for work done elsewhere; 0 turns it off. With -count, every run does, if given")
+	shake := fs.Bool("shake", true, "also run with the timing between goroutines shaken: a random yield or short sleep where they meet (channel operations, go statements, sync calls) in the test's package, to bring out orderings that rarely happen. With -count, every run does, if given")
 	cpu := fs.Int("cpu", 0, "with -count, GOMAXPROCS for every run (go test -cpu); 0 means the default")
 	leaks := fs.Bool("leaks", true, "report goroutines a test leaves running after it ends")
 	order := fs.Bool("order", true, "also run each package's tests together in shuffled orders, to find tests that fail after another test (spends a quarter of -budget)")
@@ -139,6 +140,9 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		if set["waits"] {
 			cond.Waits = *waits
 		}
+		if set["shake"] {
+			cond.Shake = *shake
+		}
 		results, err = runCount(ctx, targets, *count, cond, leakCheck, bins)
 	} else {
 		rerunBudget := *budget
@@ -146,7 +150,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 			rerunBudget = *budget * 3 / 4
 		}
 		results, err = runner.RunBudget(ctx, targets, runner.Budget{
-			Total: rerunBudget, MaxRuns: *maxRuns, Conditions: conditions(*race, *stress, *waits), Leaks: leakCheck, Binaries: bins,
+			Total: rerunBudget, MaxRuns: *maxRuns, Conditions: conditions(*race, *stress, *waits, *shake), Leaks: leakCheck, Binaries: bins,
 		})
 		if *order && err == nil {
 			md.Order, err = findOrderDeps(ctx, targets, *budget-rerunBudget, bins)
@@ -237,8 +241,9 @@ func runStress(ctx context.Context, args []string, stdout, stderr io.Writer) int
 // conditions are the settings budget runs rotate through: one CPU, which
 // serializes goroutines, and all CPUs, which runs them in parallel; optionally
 // all CPUs while every CPU is kept busy, all CPUs with the test's waits cut to
-// 1/waits of their time, and all CPUs under the race detector.
-func conditions(race, stress bool, waits int) []runner.Condition {
+// 1/waits of their time, all CPUs with the timing between goroutines shaken,
+// and all CPUs under the race detector.
+func conditions(race, stress bool, waits int, shake bool) []runner.Condition {
 	n := runtime.NumCPU()
 	cs := []runner.Condition{{CPU: 1}}
 	if n > 1 {
@@ -249,6 +254,9 @@ func conditions(race, stress bool, waits int) []runner.Condition {
 	}
 	if waits > 1 {
 		cs = append(cs, runner.Condition{CPU: n, Waits: waits})
+	}
+	if shake {
+		cs = append(cs, runner.Condition{CPU: n, Shake: true})
 	}
 	if race {
 		cs = append(cs, runner.Condition{CPU: n, Race: true})

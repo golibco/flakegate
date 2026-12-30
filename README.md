@@ -18,8 +18,9 @@ ones are flaky.
    packages. Tests your change doesn't touch are skipped.
 2. **Runs them many times** within a time budget (1 minute by default). Fast
    tests get hundreds of runs, slow ones fewer. It switches between one CPU,
-   all CPUs, all CPUs kept busy, and the test's waits cut short, because a
-   busy or slow machine brings out timing bugs much sooner.
+   all CPUs, all CPUs kept busy, the test's waits cut short, and the timing
+   between goroutines shaken, because a busy or slow machine, or an unlucky
+   ordering, brings out timing bugs much sooner.
 3. **Checks the base branch.** Each test that failed is rerun on the commit
    your branch started from, under the same conditions. A test that fails
    about as often there is reported, but doesn't fail your branch: it was
@@ -71,6 +72,7 @@ Common options:
 | `-leaks=false` | Don't report goroutines tests leave running |
 | `-order=false` | Don't look for tests that fail after another test |
 | `-waits 0` | Don't run tests with their waits cut short (default: cut to 1/4) |
+| `-shake=false` | Don't run tests with the timing between goroutines shaken |
 | `-lines=false` | Don't show the code that runs only when a flaky test fails |
 | `-base-check=false` | Don't rerun failing tests on the base branch; any failure fails the run |
 | `-test TestA,TestB -pkg ./orders` | Check these tests instead of finding them. A subtest is `TestA/case` |
@@ -153,6 +155,28 @@ Set the fraction with `-waits 8`, or turn it off with `-waits 0`. With
 `-count`, `-waits` and `-cpu` apply to every run, which is how the reproduce
 command replays the failure.
 
+Some bugs between goroutines need one goroutine to stop at just the wrong
+moment, such as between checking a cache and filling it, which happens once
+in thousands of runs. To make it happen often, flakegate also runs each test
+with the timing between goroutines shaken: before each channel send, receive,
+close and select, each `go` statement, and each call of a `sync` or
+`sync/atomic` method, in the test's package and its test files, it sometimes
+yields the CPU (one time in 5) or sleeps up to a millisecond (one in 50).
+After a `go` statement it sometimes yields too, so the new goroutine runs
+first. In flakegate's own fixture, a check-then-act bug that failed 0 of
+3,000 plain runs fails about 28% of shaken ones:
+
+```
+TestComputesOnce flaky
+  likely cause: concurrency: fails more with the timing between goroutines shaken (58/200 vs 0/529)
+  by condition: cpu=1 0/129 failed, cpu=10 0/200 failed, cpu=10,stress 0/200 failed, cpu=10,shake 58/200 failed
+  reproduce: flakegate -pkg ./cache -test 'TestComputesOnce' -count=3 -cpu=10 -shake
+```
+
+Like the short waits, the calls go into copies given to `go test -overlay`.
+Turn it off with `-shake=false`. The coverage reruns shake only the test
+files, because `go test -cover` reads the package's own files from disk.
+
 When a test fails only while the CPUs are busy, its reproduce command starts
 with `flakegate stress --`, which runs any command while every CPU is kept
 busy.
@@ -212,6 +236,9 @@ flakegate puts ideas from studies of flaky tests into one Go tool:
   fault localization, from
   [Empirical Evaluation of the Tarantula Automatic Fault-Localization Technique](https://dl.acm.org/doi/10.1145/1101908.1101949)
   (Jones and Harrold, ASE 2005), applied to the runs of one test.
+- Shaking the timing where goroutines meet follows the noise making of
+  [Multithreaded Java program test generation](https://dl.acm.org/doi/10.1147/sj.411.0111)
+  (Edelstein et al., IBM Systems Journal 2002, the ConTest tool).
 - How many runs it takes to trust a pass is discussed in
   [An Empirical Study of Flaky Tests in Python](https://arxiv.org/pdf/2101.09077)
   (Gruber et al., ICST 2021).
