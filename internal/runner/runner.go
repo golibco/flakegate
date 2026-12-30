@@ -34,6 +34,11 @@ type Condition struct {
 	// a sync method, it sometimes yields the CPU or sleeps briefly, to bring
 	// out orderings a test only rarely sees. It needs Binaries.
 	Shake bool
+	// Copies, when above 1, runs that many processes of the test at once,
+	// splitting the runs between them, to bring out tests that use a fixed
+	// port, file, directory or database name, which collide when CI runs
+	// several jobs on one machine.
+	Copies int
 }
 
 func (c Condition) String() string {
@@ -52,6 +57,9 @@ func (c Condition) String() string {
 	}
 	if c.Shake {
 		s += ",shake"
+	}
+	if c.Copies > 1 {
+		s += fmt.Sprintf(",copies=%d", c.Copies)
 	}
 	return s
 }
@@ -203,9 +211,14 @@ func Run(ctx context.Context, opts Options) ([]Result, error) {
 		pkg = "."
 	}
 
+	copies := max(opts.Condition.Copies, 1)
+	perCopy := opts.Count // runs in each process
+	if copies > 1 {
+		perCopy = max(1, (opts.Count+copies-1)/copies)
+	}
 	args := []string{"test", "-json",
 		"-run", RunPattern(opts.Tests),
-		fmt.Sprintf("-count=%d", opts.Count),
+		fmt.Sprintf("-count=%d", perCopy),
 		"-shuffle=on"}
 	args = append(args, opts.Condition.args()...)
 	if opts.Timeout > 0 {
@@ -241,91 +254,125 @@ func Run(ctx context.Context, opts Options) ([]Result, error) {
 	if overlay != "" {
 		args = append(args, "-overlay="+overlay)
 	}
-	var cmd *exec.Cmd
+	var newCmd func() *exec.Cmd
 	if opts.Binaries != nil {
 		bin, test2json, err := opts.Binaries.get(ctx, opts.Dir, pkg, build{overlay: overlay, race: opts.Condition.Race})
 		if err != nil {
 			return nil, err
 		}
-		cmd = exec.CommandContext(ctx, test2json, append([]string{"-t", bin.path}, binaryArgs(opts)...)...)
-		cmd.Dir = bin.pkgDir // where go test runs it, so tests find their testdata
+		o := opts
+		o.Count = perCopy
+		newCmd = func() *exec.Cmd {
+			cmd := exec.CommandContext(ctx, test2json, append([]string{"-t", bin.path}, binaryArgs(o)...)...)
+			cmd.Dir = bin.pkgDir // where go test runs it, so tests find their testdata
+			return cmd
+		}
 	} else {
-		cmd = exec.CommandContext(ctx, "go", append(args, pkg)...)
-		cmd.Dir = opts.Dir
+		newCmd = func() *exec.Cmd {
+			cmd := exec.CommandContext(ctx, "go", append(args, pkg)...)
+			cmd.Dir = opts.Dir
+			return cmd
+		}
 	}
-	if opts.Leaks != nil && leakSkip == "" && len(opts.Tests) > 1 {
-		// Show each leaked goroutine's creators, to tell which test started it.
-		cmd.Env = godebugWith(os.Environ(), fmt.Sprintf("tracebackancestors=%d", leakAncestors))
-	}
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
+	// Each copy is a separate process, started together, as a CI machine
+	// running several jobs at once would run them.
+	outs := make([]bytes.Buffer, copies)
+	errs := make([]bytes.Buffer, copies)
+	runErrs := make([]error, copies)
 	var stopStress func()
 	if opts.Condition.Stress {
 		stopStress = Stress(runtime.NumCPU())
 	}
-	runErr := cmd.Run() // exits non-zero whenever a test fails, so judge by the events
+	var wg sync.WaitGroup
+	for i := range copies {
+		cmd := newCmd()
+		if opts.Leaks != nil && leakSkip == "" && len(opts.Tests) > 1 {
+			// Show each leaked goroutine's creators, to tell which test started it.
+			cmd.Env = godebugWith(os.Environ(), fmt.Sprintf("tracebackancestors=%d", leakAncestors))
+		}
+		cmd.Stdout, cmd.Stderr = &outs[i], &errs[i]
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			runErrs[i] = cmd.Run() // exits non-zero whenever a test fails, so judge by the events
+		}()
+	}
+	wg.Wait()
 	if stopStress != nil {
 		stopStress()
 	}
+	runErr := errors.Join(runErrs...)
+	var stdout, stderr bytes.Buffer
+	for i := range copies {
+		stderr.Write(errs[i].Bytes())
+	}
 
 	byName := make(map[string]*Result, len(opts.Tests))
-	current := map[string][]string{} // output of each test's run in progress
 	for _, name := range opts.Tests {
 		byName[name] = &Result{Pkg: pkg, Name: name}
 	}
 	seed := ""
-	var leaks leakReport
+	var leaks leakReport   // from the copy that left the most goroutines running
 	var pkgOutput []string // output outside any test, e.g. a crash before the first one
-	sc := bufio.NewScanner(&stdout)
-	sc.Buffer(make([]byte, 0, 64*1024), 10*1024*1024)
-	for sc.Scan() {
-		var ev event
-		if err := json.Unmarshal(sc.Bytes(), &ev); err != nil {
-			continue // not a JSON event, e.g. stray output
-		}
-		if ev.Test == "" && ev.Action == "output" && strings.HasPrefix(ev.Output, "-test.shuffle ") {
-			seed = strings.TrimSpace(strings.TrimPrefix(ev.Output, "-test.shuffle "))
-			continue
-		}
-		if ev.Test == "" && ev.Action == "output" && parseLeakLine(&leaks, ev.Output) {
-			continue
-		}
-		if ev.Test == "" && ev.Action == "output" && keepLine(ev.Output) && !strings.HasPrefix(ev.Output, "ok ") &&
-			len(pkgOutput) < maxFailureLines {
-			pkgOutput = append(pkgOutput, strings.TrimRight(ev.Output, "\n"))
-		}
-		name, ok := target(byName, ev.Test) // fold subtest output into its test
-		if !ok {
-			continue // package events, or tests not asked for
-		}
-		r := byName[name]
-		switch {
-		case ev.Action == "run" && ev.Test == name:
-			current[name] = nil
-		case ev.Action == "output":
-			if strings.Contains(ev.Output, "WARNING: DATA RACE") || strings.Contains(ev.Output, "race detected during execution of test") {
-				r.Race = true
+	for i := range copies {
+		current := map[string][]string{} // output of each test's run in progress
+		var copyLeaks leakReport
+		stdout.Write(outs[i].Bytes())
+		sc := bufio.NewScanner(&outs[i])
+		sc.Buffer(make([]byte, 0, 64*1024), 10*1024*1024)
+		for sc.Scan() {
+			var ev event
+			if err := json.Unmarshal(sc.Bytes(), &ev); err != nil {
+				continue // not a JSON event, e.g. stray output
 			}
-			if keepLine(ev.Output) {
-				current[name] = capture(current[name], strings.TrimRight(ev.Output, "\n"))
+			if ev.Test == "" && ev.Action == "output" && strings.HasPrefix(ev.Output, "-test.shuffle ") {
+				if seed == "" {
+					seed = strings.TrimSpace(strings.TrimPrefix(ev.Output, "-test.shuffle "))
+				}
+				continue
 			}
-		case ev.Action == "pass" && ev.Test == name:
-			r.Passes++
-		case ev.Action == "skip" && ev.Test == name:
-			r.Skips++
-		case ev.Action == "fail" && ev.Test == name:
-			r.Fails++
-			if r.FirstFailure == nil {
-				r.FirstFailure = failureLines(current[name], maxFailureLines)
+			if ev.Test == "" && ev.Action == "output" && parseLeakLine(&copyLeaks, ev.Output) {
+				continue
+			}
+			if ev.Test == "" && ev.Action == "output" && keepLine(ev.Output) && !strings.HasPrefix(ev.Output, "ok ") &&
+				len(pkgOutput) < maxFailureLines {
+				pkgOutput = append(pkgOutput, strings.TrimRight(ev.Output, "\n"))
+			}
+			name, ok := target(byName, ev.Test) // fold subtest output into its test
+			if !ok {
+				continue // package events, or tests not asked for
+			}
+			r := byName[name]
+			switch {
+			case ev.Action == "run" && ev.Test == name:
+				current[name] = nil
+			case ev.Action == "output":
+				if strings.Contains(ev.Output, "WARNING: DATA RACE") || strings.Contains(ev.Output, "race detected during execution of test") {
+					r.Race = true
+				}
+				if keepLine(ev.Output) {
+					current[name] = capture(current[name], strings.TrimRight(ev.Output, "\n"))
+				}
+			case ev.Action == "pass" && ev.Test == name:
+				r.Passes++
+			case ev.Action == "skip" && ev.Test == name:
+				r.Skips++
+			case ev.Action == "fail" && ev.Test == name:
+				r.Fails++
 				if r.FirstFailure == nil {
-					r.FirstFailure = []string{}
+					r.FirstFailure = failureLines(current[name], maxFailureLines)
+					if r.FirstFailure == nil {
+						r.FirstFailure = []string{}
+					}
 				}
 			}
 		}
-	}
-	if err := sc.Err(); err != nil {
-		return nil, fmt.Errorf("reading go test output: %w", err)
+		if err := sc.Err(); err != nil {
+			return nil, fmt.Errorf("reading go test output: %w", err)
+		}
+		if copyLeaks.seen && (!leaks.seen || copyLeaks.count > leaks.count) {
+			leaks = copyLeaks
+		}
 	}
 
 	results := make([]Result, 0, len(opts.Tests))
@@ -339,7 +386,7 @@ func Run(ctx context.Context, opts Options) ([]Result, error) {
 		r.LeakSkip = leakSkip
 		if leaks.seen {
 			if n, st := leaksOf(leaks, name, opts.Tests); n > 0 {
-				r.Leaked, r.LeakRuns, r.Leak = n, r.Runs()+r.Skips, trimStack(st, maxLeakLines)
+				r.Leaked, r.LeakRuns, r.Leak = n, (r.Runs()+r.Skips)/copies, trimStack(st, maxLeakLines)
 			}
 		}
 		if r.Fails > 0 {
@@ -374,10 +421,10 @@ func keepLine(s string) bool {
 
 // repro returns a go test command that replays the same call for one test:
 // same count, shuffle seed and condition. Timing flakes may still need a few
-// tries. A condition that rewrites the test's code cannot be replayed by go
-// test alone, so for it the command is a flakegate one.
+// tries. A condition that rewrites the test's code, or runs copies of it,
+// cannot be replayed by go test alone, so for it the command is a flakegate one.
 func repro(name string, opts Options, pkg, seed string) string {
-	if opts.Condition.rewrites() {
+	if opts.Condition.rewrites() || opts.Condition.Copies > 1 {
 		parts := []string{"flakegate", "-pkg", pkg, "-test", "'" + name + "'", fmt.Sprintf("-count=%d", opts.Count)}
 		if opts.Condition.Stress {
 			parts = append([]string{"flakegate stress --"}, parts...)
@@ -393,6 +440,9 @@ func repro(name string, opts Options, pkg, seed string) string {
 		}
 		if opts.Condition.Shake {
 			parts = append(parts, "-shake")
+		}
+		if opts.Condition.Copies > 1 {
+			parts = append(parts, fmt.Sprintf("-copies=%d", opts.Condition.Copies))
 		}
 		return strings.Join(parts, " ")
 	}

@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -64,7 +65,7 @@ const (
 
 // Lines finds the lines of code that go with a flaky test failing. It reruns
 // the test, one run per process so each run gets its own coverage profile,
-// under cond for about share, and compares the lines the failing runs ran
+// under cond for about share (with cond.Copies processes at a time), and compares the lines the failing runs ran
 // with those the passing runs ran. Coverage covers the packages of the main
 // module the test's package uses; test files are not covered.
 //
@@ -107,34 +108,48 @@ func Lines(ctx context.Context, t Target, cond Condition, share time.Duration, b
 		defer Stress(runtime.NumCPU())()
 	}
 	var fails, passes []map[string]bool // lines each run ran, by "file:line"
-	for i := 0; i < linesMaxRuns && time.Now().Before(deadline); i++ {
+	batch := max(cond.Copies, 1)        // runs started together, as copies side by side
+	for i := 0; i < linesMaxRuns && time.Now().Before(deadline); i += batch {
 		if len(fails) >= linesEnough && len(passes) >= linesEnough {
 			break
 		}
-		profile := filepath.Join(tmp, fmt.Sprintf("run%d.out", i))
-		args := []string{"-test.run=" + RunPattern([]string{t.Test}), "-test.count=1", "-test.coverprofile=" + profile,
-			"-test.timeout=" + max(2*share, time.Minute).String()}
-		if cond.CPU > 0 {
-			args = append(args, fmt.Sprintf("-test.cpu=%d", cond.CPU))
+		cmds := make([]*exec.Cmd, batch)
+		profiles := make([]string, batch)
+		runErrs := make([]error, batch)
+		var wg sync.WaitGroup
+		for j := range batch {
+			profiles[j] = filepath.Join(tmp, fmt.Sprintf("run%d.out", i+j))
+			args := []string{"-test.run=" + RunPattern([]string{t.Test}), "-test.count=1", "-test.coverprofile=" + profiles[j],
+				"-test.timeout=" + max(2*share, time.Minute).String()}
+			if cond.CPU > 0 {
+				args = append(args, fmt.Sprintf("-test.cpu=%d", cond.CPU))
+			}
+			cmds[j] = exec.CommandContext(ctx, bin.path, args...)
+			cmds[j].Dir = bin.pkgDir
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				runErrs[j] = cmds[j].Run()
+			}()
 		}
-		cmd := exec.CommandContext(ctx, bin.path, args...)
-		cmd.Dir = bin.pkgDir
-		runErr := cmd.Run()
+		wg.Wait()
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		ran, err := readProfile(profile)
-		if err != nil {
-			continue // it crashed before writing coverage; nothing to compare
-		}
-		var exit *exec.ExitError
-		switch {
-		case runErr == nil:
-			passes = append(passes, ran)
-		case errors.As(runErr, &exit):
-			fails = append(fails, ran)
-		default:
-			return nil, runErr
+		for j := range batch {
+			ran, err := readProfile(profiles[j])
+			if err != nil {
+				continue // it crashed before writing coverage; nothing to compare
+			}
+			var exit *exec.ExitError
+			switch {
+			case runErrs[j] == nil:
+				passes = append(passes, ran)
+			case errors.As(runErrs[j], &exit):
+				fails = append(fails, ran)
+			default:
+				return nil, runErrs[j]
+			}
 		}
 	}
 	if len(fails) < linesMinFails || len(passes) < linesMinPasses {
@@ -164,7 +179,8 @@ func compareRuns(fails, passes []map[string]bool) []Line {
 	var out []Line
 	for key := range all {
 		i := strings.LastIndex(key, ":")
-		n, err := strconv.Atoi(key[i+1:])
+		line, _, _ := strings.Cut(key[i+1:], ".") // "line.col"
+		n, err := strconv.Atoi(line)
 		if err != nil {
 			continue
 		}
@@ -221,8 +237,10 @@ func abs(n int) int {
 	return n
 }
 
-// readProfile returns the lines a coverage profile shows ran, by
-// "importpath/file.go:line", where line is the first line of each block that ran.
+// readProfile returns the blocks of code a coverage profile shows ran, by
+// "importpath/file.go:line.col", where they start. Two blocks can start on one
+// line, such as an if's condition, which always runs, and its body, which
+// may not, so the column tells them apart.
 func readProfile(path string) (map[string]bool, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -245,8 +263,8 @@ func readProfile(path string) (map[string]bool, error) {
 		if !ok {
 			continue
 		}
-		line, _, _ := strings.Cut(pos, ".")
-		ran[file+":"+line] = true
+		start, _, _ := strings.Cut(pos, ",")
+		ran[file+":"+start] = true
 	}
 	return ran, sc.Err()
 }

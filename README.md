@@ -18,9 +18,10 @@ ones are flaky.
    packages. Tests your change doesn't touch are skipped.
 2. **Runs them many times** within a time budget (1 minute by default). Fast
    tests get hundreds of runs, slow ones fewer. It switches between one CPU,
-   all CPUs, all CPUs kept busy, the test's waits cut short, and the timing
-   between goroutines shaken, because a busy or slow machine, or an unlucky
-   ordering, brings out timing bugs much sooner.
+   all CPUs, all CPUs kept busy, the test's waits cut short, the timing
+   between goroutines shaken, and copies of the test running side by side,
+   because a busy or slow machine, an unlucky ordering, or another job on
+   the same machine brings out these bugs much sooner.
 3. **Checks the base branch.** Each test that failed is rerun on the commit
    your branch started from, under the same conditions. A test that fails
    about as often there is reported, but doesn't fail your branch: it was
@@ -73,6 +74,7 @@ Common options:
 | `-order=false` | Don't look for tests that fail after another test |
 | `-waits 0` | Don't run tests with their waits cut short (default: cut to 1/4) |
 | `-shake=false` | Don't run tests with the timing between goroutines shaken |
+| `-copies 0` | Don't run copies of each test side by side (default: 4) |
 | `-lines=false` | Don't show the code that runs only when a flaky test fails |
 | `-base-check=false` | Don't rerun failing tests on the base branch; any failure fails the run |
 | `-test TestA,TestB -pkg ./orders` | Check these tests instead of finding them. A subtest is `TestA/case` |
@@ -176,6 +178,23 @@ TestComputesOnce flaky
 Like the short waits, the calls go into copies given to `go test -overlay`.
 Turn it off with `-shake=false`. The coverage reruns shake only the test
 files, because `go test -cover` reads the package's own files from disk.
+
+CI machines often run several jobs at once, and test runners shard a suite
+across processes. A test that listens on a fixed port, or writes a fixed
+file, directory or database name, passes on its own and fails when another
+copy of it runs at the same time. flakegate also runs 4 copies of each test
+at once, in separate processes, splitting the runs between them:
+
+```
+TestFixedPort flaky
+  likely cause: shared resource: fails more with copies of it running side by side (51/68 vs 0/51)
+  what to check: ... use a port chosen by the OS (":0"), t.TempDir, or a name unique to the run
+  first failure:
+    copies_test.go:19: listen tcp 127.0.0.1:47613: bind: address already in use
+  reproduce: flakegate -pkg ./server -test 'TestFixedPort' -count=4 -cpu=10 -copies=4
+```
+
+Set the number with `-copies 8`, or turn it off with `-copies 0`.
 
 When a test fails only while the CPUs are busy, its reproduce command starts
 with `flakegate stress --`, which runs any command while every CPU is kept

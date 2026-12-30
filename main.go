@@ -58,6 +58,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	stress := fs.Bool("stress", true, "also run while every CPU is kept busy, to expose timing bugs")
 	waits := fs.Int("waits", 4, "also run with each wait in the test files (time.Sleep, time.After, context.WithTimeout, testify's Eventually) cut to 1/N of its time, to find tests that wait a fixed time for work done elsewhere; 0 turns it off. With -count, every run does, if given")
 	shake := fs.Bool("shake", true, "also run with the timing between goroutines shaken: a random yield or short sleep where they meet (channel operations, go statements, sync calls) in the test's package, to bring out orderings that rarely happen. With -count, every run does, if given")
+	copies := fs.Int("copies", 4, "also run N copies of each test at once, in separate processes, to find tests that use a fixed port, file or database name, which collide when CI runs several jobs on one machine; 0 or 1 turns it off. With -count, every run does, if given")
 	cpu := fs.Int("cpu", 0, "with -count, GOMAXPROCS for every run (go test -cpu); 0 means the default")
 	leaks := fs.Bool("leaks", true, "report goroutines a test leaves running after it ends")
 	order := fs.Bool("order", true, "also run each package's tests together in shuffled orders, to find tests that fail after another test (spends a quarter of -budget)")
@@ -67,8 +68,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
-	if *count < 0 || *budget <= 0 || *maxRuns < 1 || *waits < 0 || *cpu < 0 {
-		fmt.Fprintln(stderr, "flakegate: -count, -waits and -cpu must be at least 0, -budget positive and -max-runs at least 1")
+	if *count < 0 || *budget <= 0 || *maxRuns < 1 || *waits < 0 || *cpu < 0 || *copies < 0 {
+		fmt.Fprintln(stderr, "flakegate: -count, -waits, -copies and -cpu must be at least 0, -budget positive and -max-runs at least 1")
 		return 2
 	}
 	set := map[string]bool{} // flags given on the command line
@@ -143,6 +144,9 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		if set["shake"] {
 			cond.Shake = *shake
 		}
+		if set["copies"] {
+			cond.Copies = *copies
+		}
 		results, err = runCount(ctx, targets, *count, cond, leakCheck, bins)
 	} else {
 		rerunBudget := *budget
@@ -150,7 +154,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 			rerunBudget = *budget * 3 / 4
 		}
 		results, err = runner.RunBudget(ctx, targets, runner.Budget{
-			Total: rerunBudget, MaxRuns: *maxRuns, Conditions: conditions(*race, *stress, *waits, *shake), Leaks: leakCheck, Binaries: bins,
+			Total: rerunBudget, MaxRuns: *maxRuns, Conditions: conditions(*race, *stress, *waits, *shake, *copies), Leaks: leakCheck, Binaries: bins,
 		})
 		if *order && err == nil {
 			md.Order, err = findOrderDeps(ctx, targets, *budget-rerunBudget, bins)
@@ -242,8 +246,8 @@ func runStress(ctx context.Context, args []string, stdout, stderr io.Writer) int
 // serializes goroutines, and all CPUs, which runs them in parallel; optionally
 // all CPUs while every CPU is kept busy, all CPUs with the test's waits cut to
 // 1/waits of their time, all CPUs with the timing between goroutines shaken,
-// and all CPUs under the race detector.
-func conditions(race, stress bool, waits int, shake bool) []runner.Condition {
+// copies of the test running side by side, and all CPUs under the race detector.
+func conditions(race, stress bool, waits int, shake bool, copies int) []runner.Condition {
 	n := runtime.NumCPU()
 	cs := []runner.Condition{{CPU: 1}}
 	if n > 1 {
@@ -257,6 +261,9 @@ func conditions(race, stress bool, waits int, shake bool) []runner.Condition {
 	}
 	if shake {
 		cs = append(cs, runner.Condition{CPU: n, Shake: true})
+	}
+	if copies > 1 {
+		cs = append(cs, runner.Condition{CPU: n, Copies: copies})
 	}
 	if race {
 		cs = append(cs, runner.Condition{CPU: n, Race: true})

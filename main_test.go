@@ -222,3 +222,18 @@ func TestRunReportsShake(t *testing.T) {
 		t.Errorf("code %d, want 1; stderr %s", code, errOut.String())
 	}
 }
+
+// A test that uses a fixed port passes one at a time and is caught when copies
+// of it run side by side.
+func TestRunReportsCopies(t *testing.T) {
+	var out, errOut bytes.Buffer
+	code := run(context.Background(), []string{"-pkg", "./internal/runner/testdata/copies", "-test", "TestFixedPort", "-budget", "6s", "-order=false", "-lines=false", "-stress=false", "-shake=false"}, &out, &errOut)
+	for _, want := range []string{"likely cause: shared resource", "fails more with copies of it running side by side", ",copies=4", "-copies=4"} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("output missing %q:\n%s", want, out.String())
+		}
+	}
+	if code != 1 {
+		t.Errorf("code %d, want 1; stderr %s", code, errOut.String())
+	}
+}
