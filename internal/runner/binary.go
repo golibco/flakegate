@@ -27,8 +27,15 @@ type Binaries struct {
 }
 
 type binaryKey struct {
-	dir, pkg, overlay string
-	race              bool
+	dir, pkg string
+	build
+}
+
+// build is how a test binary is built.
+type build struct {
+	overlay  string // go test -overlay file; "" for none
+	race     bool   // build with -race
+	coverPkg string // build with -cover -coverpkg=coverPkg; "" for no coverage
 }
 
 type binary struct {
@@ -52,10 +59,9 @@ func (b *Binaries) Close() error {
 	return err
 }
 
-// get returns the test binary for pkg, built with -race and -overlay as
-// given, building it on first use. A build that fails is remembered too, so
+// get returns the test binary for pkg, built as bd says, building it on first use. A build that fails is remembered too, so
 // a package that does not compile is not rebuilt every round.
-func (b *Binaries) get(ctx context.Context, dir, pkg, overlay string, race bool) (binary, string, error) {
+func (b *Binaries) get(ctx context.Context, dir, pkg string, bd build) (binary, string, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.dir == "" {
@@ -73,7 +79,7 @@ func (b *Binaries) get(ctx context.Context, dir, pkg, overlay string, race bool)
 		b.test2json = path
 	}
 
-	key := binaryKey{dir, pkg, overlay, race}
+	key := binaryKey{dir, pkg, bd}
 	if bin, ok := b.byKey[key]; ok {
 		return bin, b.test2json, bin.err
 	}
@@ -85,11 +91,14 @@ func (b *Binaries) get(ctx context.Context, dir, pkg, overlay string, race bool)
 		bin.pkgDir = strings.TrimSpace(out)
 		bin.path = filepath.Join(b.dir, fmt.Sprintf("pkg%d.test", len(b.byKey)))
 		args := []string{"test", "-c", "-o", bin.path}
-		if race {
+		if bd.race {
 			args = append(args, "-race")
 		}
-		if overlay != "" {
-			args = append(args, "-overlay="+overlay)
+		if bd.overlay != "" {
+			args = append(args, "-overlay="+bd.overlay)
+		}
+		if bd.coverPkg != "" {
+			args = append(args, "-cover", "-coverpkg="+bd.coverPkg)
 		}
 		if out, err := goCmd(ctx, dir, append(args, pkg)...); err != nil {
 			bin.err = fmt.Errorf("go test failed before running any test: building %s: %v\n%s", pkg, err, out)

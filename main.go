@@ -59,6 +59,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	leaks := fs.Bool("leaks", true, "report goroutines a test leaves running after it ends")
 	order := fs.Bool("order", true, "also run each package's tests together in shuffled orders, to find tests that fail after another test (spends a quarter of -budget)")
 	baseCheck := fs.Bool("base-check", true, "rerun tests that fail on the base commit too; a test that fails as often there does not fail the run (spends up to -budget more, only when a test fails)")
+	lines := fs.Bool("lines", true, "rerun each flaky test with coverage, to show the lines of code that run when it fails and not when it passes (spends up to a quarter of -budget more, only when a test is flaky)")
 	markdown := fs.String("markdown", "", "also write the report as Markdown to this file, e.g. for a PR comment")
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -75,7 +76,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		}
 	}
 
-	md := mdReport{Base: *base, Budget: *budget, Count: *count, Reasons: map[string]string{}, OnBase: map[string]basecheck.Outcome{}}
+	md := mdReport{Base: *base, Budget: *budget, Count: *count, Reasons: map[string]string{}, OnBase: map[string]basecheck.Outcome{}, Lines: map[string][]runner.Line{}}
 	writeMD := func() bool {
 		if *markdown == "" {
 			return true
@@ -150,6 +151,9 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if *baseCheck && md.Base != "" && err == nil {
 		err = checkBase(ctx, stdout, *base, results, *budget, bins, md.OnBase)
 	}
+	if *lines && err == nil {
+		err = findLines(ctx, stdout, results, *budget/4, bins, md.Lines)
+	}
 
 	code := 0
 	tw := tabwriter.NewWriter(stdout, 0, 0, 2, ' ', 0)
@@ -177,7 +181,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	for _, r := range results {
 		if r.Fails > 0 || r.Err != "" || r.Leaked > 0 {
 			o, checked := md.OnBase[r.Pkg+" "+r.Name]
-			printDetails(stdout, r, o, checked)
+			printDetails(stdout, r, o, checked, md.Lines[r.Pkg+" "+r.Name])
 		}
 	}
 	for _, d := range md.Order {
@@ -276,9 +280,39 @@ func checkBase(ctx context.Context, stdout io.Writer, base string, results []run
 	return nil
 }
 
+// findLines reruns each flaky test with coverage, splitting total between
+// them, and records in found the lines of code that run when it fails and not
+// when it passes. A test whose lines cannot be found is left out: the reruns
+// already reported it. It returns ctx's error if the run was stopped.
+func findLines(ctx context.Context, stdout io.Writer, results []runner.Result, total time.Duration, bins *runner.Binaries, found map[string][]runner.Line) error {
+	var flaky []runner.Result
+	for _, r := range results {
+		if r.Status() == "flaky" {
+			flaky = append(flaky, r)
+		}
+	}
+	if len(flaky) == 0 {
+		return nil
+	}
+	fmt.Fprintf(stdout, "rerunning %s with coverage, to find the code that runs when it fails\n\n", plural(len(flaky), "flaky test"))
+	deadline := time.Now().Add(total)
+	for i, r := range flaky {
+		share := time.Until(deadline) / time.Duration(len(flaky)-i)
+		cond, _ := runner.WorstCondition(r)
+		ls, _ := runner.Lines(ctx, runner.Target{Pkg: r.Pkg, Test: r.Name}, cond, share, bins)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if len(ls) > 0 {
+			found[r.Pkg+" "+r.Name] = ls
+		}
+	}
+	return nil
+}
+
 // printDetails explains a failing test: where it fails, what it printed, how
 // to replay it, and, if it was checked, whether it failed before this change.
-func printDetails(w io.Writer, r runner.Result, onBase basecheck.Outcome, checked bool) {
+func printDetails(w io.Writer, r runner.Result, onBase basecheck.Outcome, checked bool, lines []runner.Line) {
 	fmt.Fprintf(w, "\n%s %s\n", r.Name, r.Status())
 	if checked {
 		fmt.Fprintf(w, "  compared with base: %s\n", onBase)
@@ -304,6 +338,12 @@ func printDetails(w io.Writer, r runner.Result, onBase basecheck.Outcome, checke
 		fmt.Fprintln(w, "  first failure:")
 		for _, l := range r.FirstFailure {
 			fmt.Fprintf(w, "    %s\n", strings.TrimSpace(l))
+		}
+	}
+	if len(lines) > 0 {
+		fmt.Fprintln(w, "  code that runs differently when it fails:")
+		for _, l := range lines {
+			fmt.Fprintf(w, "    %s\n", l)
 		}
 	}
 	if r.Leaked > 0 {

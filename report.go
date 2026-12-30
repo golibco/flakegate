@@ -23,6 +23,7 @@ type mdReport struct {
 	Results []runner.Result
 	Order   []runner.OrderDep            // tests that fail after another test
 	OnBase  map[string]basecheck.Outcome // "pkg name" -> the failing test rerun on the base commit
+	Lines   map[string][]runner.Line     // "pkg name" -> code that runs when the flaky test fails and not when it passes
 	Elapsed time.Duration
 	Stopped string // why the run ended before every test was checked; empty if it did not
 }
@@ -161,6 +162,13 @@ func (m mdReport) String() string {
 				b.WriteString(strings.TrimSpace(l) + "\n")
 			}
 			b.WriteString("```\n\n")
+		}
+		if ls := m.Lines[r.Pkg+" "+r.Name]; len(ls) > 0 {
+			b.WriteString("Code that runs differently when it fails:\n\n| Line | Code | Failing runs that ran it | Passing runs that ran it |\n| --- | --- | --- | --- |\n")
+			for _, l := range ls {
+				fmt.Fprintf(&b, "| `%s:%d` | `%s` | %d/%d | %d/%d |\n", l.File, l.Line, cell(strings.ReplaceAll(l.Code, "`", "'")), l.InFails, l.Fails, l.InPasses, l.Passes)
+			}
+			b.WriteString("\n")
 		}
 		if r.Leaked > 0 {
 			b.WriteString("**Leaves goroutines running:** " + leakSummary(r) + ". To fix it, " + leakAdvice + ".\n\n")

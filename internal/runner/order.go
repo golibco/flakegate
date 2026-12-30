@@ -190,7 +190,7 @@ func (r pkgRun) before(test string) []string {
 
 // runOnce runs pkg's top-level tests (all of them, or just tests) once, shuffled with seed.
 func (o Order) runOnce(ctx context.Context, dir, pkg string, tests []string, seed string) (pkgRun, error) {
-	bin, test2json, err := o.Binaries.get(ctx, dir, pkg, "", false)
+	bin, test2json, err := o.Binaries.get(ctx, dir, pkg, build{})
 	if err != nil {
 		return pkgRun{}, err
 	}
