@@ -24,6 +24,7 @@ type Binaries struct {
 	dir       string // temp dir for the binaries; "" until first used
 	test2json string // path of the test2json tool built there
 	byKey     map[binaryKey]binary
+	rewritten map[rewriteKey]rewriteResult // files each rewriting condition changes, by package
 }
 
 type binaryKey struct {
@@ -45,7 +46,9 @@ type binary struct {
 }
 
 // NewBinaries returns a Binaries with nothing built yet.
-func NewBinaries() *Binaries { return &Binaries{byKey: map[binaryKey]binary{}} }
+func NewBinaries() *Binaries {
+	return &Binaries{byKey: map[binaryKey]binary{}, rewritten: map[rewriteKey]rewriteResult{}}
+}
 
 // Close removes the binaries.
 func (b *Binaries) Close() error {
@@ -55,7 +58,7 @@ func (b *Binaries) Close() error {
 		return nil
 	}
 	err := os.RemoveAll(b.dir)
-	b.dir, b.test2json, b.byKey = "", "", map[binaryKey]binary{}
+	b.dir, b.test2json, b.byKey, b.rewritten = "", "", map[binaryKey]binary{}, map[rewriteKey]rewriteResult{}
 	return err
 }
 
@@ -64,12 +67,8 @@ func (b *Binaries) Close() error {
 func (b *Binaries) get(ctx context.Context, dir, pkg string, bd build) (binary, string, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.dir == "" {
-		d, err := os.MkdirTemp("", "flakegate-bin-")
-		if err != nil {
-			return binary{}, "", err
-		}
-		b.dir = d
+	if err := b.makeDir(); err != nil {
+		return binary{}, "", err
 	}
 	if b.test2json == "" {
 		path := filepath.Join(b.dir, "test2json")
@@ -110,6 +109,19 @@ func (b *Binaries) get(ctx context.Context, dir, pkg string, bd build) (binary, 
 		b.byKey[key] = bin
 	}
 	return bin, b.test2json, bin.err
+}
+
+// makeDir creates the temp dir for the binaries, once. b.mu must be held.
+func (b *Binaries) makeDir() error {
+	if b.dir != "" {
+		return nil
+	}
+	d, err := os.MkdirTemp("", "flakegate-bin-")
+	if err != nil {
+		return err
+	}
+	b.dir = d
+	return nil
 }
 
 // goCmd runs the go command in dir and returns its combined output.

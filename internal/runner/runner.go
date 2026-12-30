@@ -24,6 +24,11 @@ type Condition struct {
 	CPU    int  // GOMAXPROCS for the run (go test -cpu); 0 means the default
 	Race   bool // run under the race detector
 	Stress bool // keep every CPU busy while the test runs, so timing bugs show up (as in Shaker, ICSME 2020)
+	// Waits, when above 1, cuts each wait in the test's files (time.Sleep,
+	// time.After, context.WithTimeout, testify's Eventually, ...) to 1/Waits
+	// of its time, to bring out tests that wait a fixed time for work done
+	// elsewhere. It needs Binaries.
+	Waits int
 }
 
 func (c Condition) String() string {
@@ -36,6 +41,9 @@ func (c Condition) String() string {
 	}
 	if c.Stress {
 		s += ",stress"
+	}
+	if c.Waits > 1 {
+		s += fmt.Sprintf(",waits/%d", c.Waits)
 	}
 	return s
 }
@@ -196,13 +204,34 @@ func Run(ctx context.Context, opts Options) ([]Result, error) {
 		args = append(args, "-timeout="+opts.Timeout.String())
 	}
 	var leakSkip, overlay string
+	replace := map[string]string{} // files the overlay replaces
 	if opts.Leaks != nil {
 		if s := opts.Leaks.setup(ctx, opts.Dir, pkg); s.overlay != "" {
 			overlay = s.overlay
-			args = append(args, "-overlay="+s.overlay)
+			for k, v := range s.replace {
+				replace[k] = v
+			}
 		} else {
 			leakSkip = s.skip
 		}
+	}
+	if opts.Condition.rewrites() {
+		if opts.Binaries == nil {
+			return nil, fmt.Errorf("condition %s needs Binaries", opts.Condition)
+		}
+		files, err := opts.Binaries.rewrite(ctx, opts.Dir, pkg, opts.Condition)
+		if err != nil {
+			return nil, err
+		}
+		for k, v := range files {
+			replace[k] = v
+		}
+		if overlay, err = opts.Binaries.overlayFile(replace); err != nil {
+			return nil, err
+		}
+	}
+	if overlay != "" {
+		args = append(args, "-overlay="+overlay)
 	}
 	var cmd *exec.Cmd
 	if opts.Binaries != nil {
@@ -336,8 +365,23 @@ func keepLine(s string) bool {
 }
 
 // repro returns a go test command that replays the same call for one test:
-// same count, shuffle seed and condition. Timing flakes may still need a few tries.
+// same count, shuffle seed and condition. Timing flakes may still need a few
+// tries. A condition that rewrites the test's code cannot be replayed by go
+// test alone, so for it the command is a flakegate one.
 func repro(name string, opts Options, pkg, seed string) string {
+	if opts.Condition.rewrites() {
+		parts := []string{"flakegate", "-pkg", pkg, "-test", "'" + name + "'", fmt.Sprintf("-count=%d", opts.Count)}
+		if opts.Condition.Stress {
+			parts = append([]string{"flakegate stress --"}, parts...)
+		}
+		if opts.Condition.CPU > 0 {
+			parts = append(parts, fmt.Sprintf("-cpu=%d", opts.Condition.CPU))
+		}
+		if opts.Condition.Race {
+			parts = append(parts, "-race")
+		}
+		return strings.Join(append(parts, fmt.Sprintf("-waits=%d", opts.Condition.Waits)), " ")
+	}
 	parts := []string{"go test", "-run '" + RunPattern([]string{name}) + "'", fmt.Sprintf("-count=%d", opts.Count)}
 	if opts.Condition.Stress {
 		parts = append([]string{"flakegate stress --"}, parts...)
@@ -584,6 +628,15 @@ func runFor(ctx context.Context, t Target, share time.Duration, b Budget) (Resul
 	capPer := max(b.MaxRuns/n, 1)      // runs allowed per condition, so the total stays within MaxRuns
 	perRun := make([]time.Duration, n) // measured time per run under each condition; 0 = not yet
 	runs := make([]int, n)
+	for ci, c := range b.Conditions {
+		// A condition that rewrites nothing in this test's package would only
+		// repeat another: give it no runs.
+		if c.rewrites() {
+			if files, err := rewriteFor(ctx, t, c, b.Binaries); err != nil || len(files) == 0 {
+				runs[ci] = capPer
+			}
+		}
+	}
 	start := time.Now()
 	var roundBudget time.Duration
 	for round := 0; ; round++ {
@@ -619,6 +672,12 @@ func runFor(ctx context.Context, t Target, share time.Duration, b Budget) (Resul
 			// Drop this round: the test killed mid-run may show as a failure it never had.
 			return total, ctx.Err()
 		}
+		if err != nil && b.Conditions[ci].rewrites() && runs[ci] == 0 {
+			// The rewritten code does not build or run, say because a name
+			// shadows a package it calls: the condition cannot be used here.
+			runs[ci] = capPer
+			continue
+		}
 		if err != nil {
 			return total, err // keep the runs that finished
 		}
@@ -637,6 +696,18 @@ func runFor(ctx context.Context, t Target, share time.Duration, b Budget) (Resul
 			return total, nil
 		}
 	}
+}
+
+// rewriteFor returns the files condition c rewrites in t's package.
+func rewriteFor(ctx context.Context, t Target, c Condition, bins *Binaries) (map[string]string, error) {
+	if bins == nil {
+		return nil, fmt.Errorf("condition %s needs Binaries", c)
+	}
+	pkg := t.Pkg
+	if pkg == "" {
+		pkg = "."
+	}
+	return bins.rewrite(ctx, t.Dir, pkg, c)
 }
 
 func allAt(runs []int, n int) bool {

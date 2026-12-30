@@ -31,6 +31,15 @@ func TestExplain(t *testing.T) {
 			evidence: `"did not finish"`,
 		},
 		{
+			name: "fails with its waits cut short",
+			r: runner.Result{Passes: 140, Fails: 20, FirstFailure: []string{"x_test.go:5: worker not ready"}, Tallies: []runner.Tally{
+				tally(1, false, 50, 0), tally(8, false, 50, 0),
+				{Condition: runner.Condition{CPU: 8, Waits: 4}, Passes: 40, Fails: 20},
+			}},
+			cause:    "async wait",
+			evidence: "fails more with its waits cut short (20/60 vs 0/100)",
+		},
+		{
 			name:     "context deadline",
 			r:        runner.Result{Passes: 9, Fails: 1, FirstFailure: []string{"x_test.go:5: context deadline exceeded"}},
 			cause:    "async wait",

@@ -83,7 +83,17 @@ func Lines(ctx context.Context, t Target, cond Condition, share time.Duration, b
 	if err != nil {
 		return nil, err
 	}
-	bin, _, err := bins.get(ctx, t.Dir, pkg, build{race: cond.Race, coverPkg: strings.Join(mod.paths, ",")})
+	bd := build{race: cond.Race, coverPkg: strings.Join(mod.paths, ",")}
+	if cond.rewrites() { // run the code the test failed with
+		files, err := bins.rewrite(ctx, t.Dir, pkg, cond)
+		if err != nil {
+			return nil, err
+		}
+		if bd.overlay, err = bins.overlayFile(files); err != nil {
+			return nil, err
+		}
+	}
+	bin, _, err := bins.get(ctx, t.Dir, pkg, bd)
 	if err != nil {
 		return nil, err
 	}
