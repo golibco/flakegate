@@ -237,3 +237,19 @@ func TestRunReportsCopies(t *testing.T) {
 		t.Errorf("code %d, want 1; stderr %s", code, errOut.String())
 	}
 }
+
+// A test that takes the local date for the UTC date passes on a UTC machine
+// and is caught by running it in a zone whose date is not UTC's.
+func TestRunReportsTimeZone(t *testing.T) {
+	t.Setenv("TZ", "UTC")
+	var out, errOut bytes.Buffer
+	code := run(context.Background(), []string{"-pkg", "./internal/runner/testdata/tz", "-test", "TestReportName", "-budget", "5s", "-order=false", "-lines=false", "-stress=false", "-copies=0"}, &out, &errOut)
+	for _, want := range []string{"likely cause: time zone or date", "fails more in time zone Pacific/", ",TZ=Pacific/", "reproduce: TZ=Pacific/"} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("output missing %q:\n%s", want, out.String())
+		}
+	}
+	if code != 1 {
+		t.Errorf("code %d, want 1; stderr %s", code, errOut.String())
+	}
+}

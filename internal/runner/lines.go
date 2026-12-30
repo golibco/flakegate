@@ -126,6 +126,7 @@ func Lines(ctx context.Context, t Target, cond Condition, share time.Duration, b
 			}
 			cmds[j] = exec.CommandContext(ctx, bin.path, args...)
 			cmds[j].Dir = bin.pkgDir
+			cmds[j].Env = cond.env()
 			wg.Add(1)
 			go func() {
 				defer wg.Done()

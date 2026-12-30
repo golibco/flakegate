@@ -58,6 +58,15 @@ func TestExplain(t *testing.T) {
 			evidence: "fails more with copies of it running side by side (40/40 vs 0/100)",
 		},
 		{
+			name: "fails in another time zone",
+			r: runner.Result{Passes: 100, Fails: 40, FirstFailure: []string{"x_test.go:5: got 2026-12-31, want 2026-12-30"}, Tallies: []runner.Tally{
+				tally(1, false, 50, 0), tally(8, false, 50, 0),
+				{Condition: runner.Condition{CPU: 8, TZ: "Pacific/Kiritimati"}, Passes: 0, Fails: 40},
+			}},
+			cause:    "time zone or date",
+			evidence: "fails more in time zone Pacific/Kiritimati, where the date is not UTC's (40/40 vs 0/100)",
+		},
+		{
 			name:     "context deadline",
 			r:        runner.Result{Passes: 9, Fails: 1, FirstFailure: []string{"x_test.go:5: context deadline exceeded"}},
 			cause:    "async wait",

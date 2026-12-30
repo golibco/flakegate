@@ -59,6 +59,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	waits := fs.Int("waits", 4, "also run with each wait in the test files (time.Sleep, time.After, context.WithTimeout, testify's Eventually) cut to 1/N of its time, to find tests that wait a fixed time for work done elsewhere; 0 turns it off. With -count, every run does, if given")
 	shake := fs.Bool("shake", true, "also run with the timing between goroutines shaken: a random yield or short sleep where they meet (channel operations, go statements, sync calls) in the test's package, to bring out orderings that rarely happen. With -count, every run does, if given")
 	copies := fs.Int("copies", 4, "also run N copies of each test at once, in separate processes, to find tests that use a fixed port, file or database name, which collide when CI runs several jobs on one machine; 0 or 1 turns it off. With -count, every run does, if given")
+	tz := fs.Bool("tz", true, "also run in a time zone whose date differs from UTC's at the moment (Pacific/Kiritimati or Pacific/Pago_Pago), to find tests that assume the machine's zone or take the local date for the UTC date")
 	cpu := fs.Int("cpu", 0, "with -count, GOMAXPROCS for every run (go test -cpu); 0 means the default")
 	leaks := fs.Bool("leaks", true, "report goroutines a test leaves running after it ends")
 	order := fs.Bool("order", true, "also run each package's tests together in shuffled orders, to find tests that fail after another test (spends a quarter of -budget)")
@@ -154,7 +155,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 			rerunBudget = *budget * 3 / 4
 		}
 		results, err = runner.RunBudget(ctx, targets, runner.Budget{
-			Total: rerunBudget, MaxRuns: *maxRuns, Conditions: conditions(*race, *stress, *waits, *shake, *copies), Leaks: leakCheck, Binaries: bins,
+			Total: rerunBudget, MaxRuns: *maxRuns, Conditions: conditions(*race, *stress, *waits, *shake, *copies, *tz), Leaks: leakCheck, Binaries: bins,
 		})
 		if *order && err == nil {
 			md.Order, err = findOrderDeps(ctx, targets, *budget-rerunBudget, bins)
@@ -246,8 +247,9 @@ func runStress(ctx context.Context, args []string, stdout, stderr io.Writer) int
 // serializes goroutines, and all CPUs, which runs them in parallel; optionally
 // all CPUs while every CPU is kept busy, all CPUs with the test's waits cut to
 // 1/waits of their time, all CPUs with the timing between goroutines shaken,
-// copies of the test running side by side, and all CPUs under the race detector.
-func conditions(race, stress bool, waits int, shake bool, copies int) []runner.Condition {
+// copies of the test running side by side, all CPUs in a time zone whose date
+// is not UTC's, and all CPUs under the race detector.
+func conditions(race, stress bool, waits int, shake bool, copies int, tz bool) []runner.Condition {
 	n := runtime.NumCPU()
 	cs := []runner.Condition{{CPU: 1}}
 	if n > 1 {
@@ -264,6 +266,9 @@ func conditions(race, stress bool, waits int, shake bool, copies int) []runner.C
 	}
 	if copies > 1 {
 		cs = append(cs, runner.Condition{CPU: n, Copies: copies})
+	}
+	if tz {
+		cs = append(cs, runner.Condition{CPU: n, TZ: runner.ZoneAwayFromUTC(time.Now())})
 	}
 	if race {
 		cs = append(cs, runner.Condition{CPU: n, Race: true})

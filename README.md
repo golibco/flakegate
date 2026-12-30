@@ -19,9 +19,10 @@ ones are flaky.
 2. **Runs them many times** within a time budget (1 minute by default). Fast
    tests get hundreds of runs, slow ones fewer. It switches between one CPU,
    all CPUs, all CPUs kept busy, the test's waits cut short, the timing
-   between goroutines shaken, and copies of the test running side by side,
-   because a busy or slow machine, an unlucky ordering, or another job on
-   the same machine brings out these bugs much sooner.
+   between goroutines shaken, copies of the test running side by side, and
+   another time zone, because a busy or slow machine, an unlucky ordering,
+   another job on the same machine, or the hour of day brings out these bugs
+   much sooner.
 3. **Checks the base branch.** Each test that failed is rerun on the commit
    your branch started from, under the same conditions. A test that fails
    about as often there is reported, but doesn't fail your branch: it was
@@ -75,6 +76,7 @@ Common options:
 | `-waits 0` | Don't run tests with their waits cut short (default: cut to 1/4) |
 | `-shake=false` | Don't run tests with the timing between goroutines shaken |
 | `-copies 0` | Don't run copies of each test side by side (default: 4) |
+| `-tz=false` | Don't run tests in a time zone whose date is not UTC's |
 | `-lines=false` | Don't show the code that runs only when a flaky test fails |
 | `-base-check=false` | Don't rerun failing tests on the base branch; any failure fails the run |
 | `-test TestA,TestB -pkg ./orders` | Check these tests instead of finding them. A subtest is `TestA/case` |
@@ -195,6 +197,23 @@ TestFixedPort flaky
 ```
 
 Set the number with `-copies 8`, or turn it off with `-copies 0`.
+
+A test that takes the local date for the UTC date, or assumes the
+machine's time zone, passes or fails by the hour of day, and by where the CI
+machine is. flakegate also runs each test in a zone whose date differs from
+UTC's at that moment: Pacific/Kiritimati (UTC+14) from 10:00 UTC, when it is
+already tomorrow there, and Pacific/Pago_Pago (UTC-11) before, when it is
+still yesterday:
+
+```
+TestReportName flaky
+  likely cause: time zone or date: fails more in time zone Pacific/Kiritimati, where the date is not UTC's (48/48 vs 0/243)
+  first failure:
+    report_test.go:13: ReportName() = "report-2026-12-31.csv", want "report-2026-12-30.csv"
+  reproduce: TZ=Pacific/Kiritimati go test -run '^(TestReportName)$' -count=1 -cpu=10 ./reports
+```
+
+Turn it off with `-tz=false`.
 
 When a test fails only while the CPUs are busy, its reproduce command starts
 with `flakegate stress --`, which runs any command while every CPU is kept
