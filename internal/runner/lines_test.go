@@ -2,6 +2,8 @@ package runner
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"reflect"
 	"testing"
 	"time"
@@ -71,5 +73,31 @@ func TestWorstCondition(t *testing.T) {
 	}
 	if _, ok := WorstCondition(Result{Tallies: []Tally{{Passes: 3}}}); ok {
 		t.Error("WorstCondition found one for a test that never failed")
+	}
+}
+
+// Two blocks start on one line: an if's condition, run in every run, and its
+// body, run only when the test fails. They are told apart by column.
+func TestReadProfileBlocksOnOneLine(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "c.out")
+	profile := "mode: set\n" +
+		"x/store.go:21.2,21.25 1 1\n" +
+		"x/store.go:21.25,23.3 1 1\n" +
+		"x/store.go:24.2,24.12 1 0\n"
+	if err := os.WriteFile(path, []byte(profile), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got, err := readProfile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]bool{"x/store.go:21.2": true, "x/store.go:21.25": true}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("readProfile = %v, want %v", got, want)
+	}
+	fails := []map[string]bool{got, got}
+	passes := []map[string]bool{{"x/store.go:21.2": true}, {"x/store.go:21.2": true}, {"x/store.go:21.2": true}, {"x/store.go:21.2": true}, {"x/store.go:21.2": true}}
+	if ls := compareRuns(fails, passes); len(ls) != 1 || ls[0].Line != 21 || ls[0].InFails != 2 || ls[0].InPasses != 0 {
+		t.Errorf("compareRuns = %+v, want line 21, in both failing runs and no passing one", ls)
 	}
 }

@@ -154,7 +154,8 @@ func compareRuns(fails, passes []map[string]bool) []Line {
 	var out []Line
 	for key := range all {
 		i := strings.LastIndex(key, ":")
-		n, err := strconv.Atoi(key[i+1:])
+		line, _, _ := strings.Cut(key[i+1:], ".") // "line.col"
+		n, err := strconv.Atoi(line)
 		if err != nil {
 			continue
 		}
@@ -211,8 +212,10 @@ func abs(n int) int {
 	return n
 }
 
-// readProfile returns the lines a coverage profile shows ran, by
-// "importpath/file.go:line", where line is the first line of each block that ran.
+// readProfile returns the blocks of code a coverage profile shows ran, by
+// "importpath/file.go:line.col", where they start. Two blocks can start on one
+// line, such as an if's condition, which always runs, and its body, which
+// may not, so the column tells them apart.
 func readProfile(path string) (map[string]bool, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -235,8 +238,8 @@ func readProfile(path string) (map[string]bool, error) {
 		if !ok {
 			continue
 		}
-		line, _, _ := strings.Cut(pos, ".")
-		ran[file+":"+line] = true
+		start, _, _ := strings.Cut(pos, ",")
+		ran[file+":"+start] = true
 	}
 	return ran, sc.Err()
 }
