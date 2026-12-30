@@ -169,7 +169,7 @@ func TestRunReportsLines(t *testing.T) {
 	args := []string{"-pkg", "./internal/runner/testdata/lines", "-test", "TestFetch", "-budget", "8s", "-order=false", "-stress=false"}
 	var out, errOut bytes.Buffer
 	code := run(context.Background(), args, &out, &errOut)
-	for _, want := range []string{"code that runs differently when it fails:", "internal/runner/testdata/lines/worker.go:23  case <-time.After(timeout):"} {
+	for _, want := range []string{"code that runs differently when it fails:", "internal/runner/testdata/lines/worker.go:25  case <-time.After(timeout):"} {
 		if !strings.Contains(out.String(), want) {
 			t.Errorf("output missing %q:\n%s", want, out.String())
 		}

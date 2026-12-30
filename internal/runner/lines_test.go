@@ -9,9 +9,10 @@ import (
 	"time"
 )
 
-// The timeout case runs in every failing run and no passing one, and the
-// success case the other way round; both are found, with their source. A
-// block of code starts at its case line, so that is the line shown.
+// The slow branch and the timeout case run in every failing run and no
+// passing one, and the success case the other way round; all are found, with
+// their source. A block of code starts at its if or case line, so that is the
+// line shown.
 func TestLinesFindsFailingBranch(t *testing.T) {
 	ls, err := Lines(context.Background(), Target{Pkg: "./testdata/lines", Test: "TestFetch"}, Condition{}, 20*time.Second, newBinaries(t))
 	if err != nil {
@@ -22,9 +23,12 @@ func TestLinesFindsFailingBranch(t *testing.T) {
 		found[l.Code] = l
 	}
 	timeout, ok := found["case <-time.After(timeout):"]
-	if !ok || timeout.File != "internal/runner/testdata/lines/worker.go" || timeout.Line != 23 ||
+	if !ok || timeout.File != "internal/runner/testdata/lines/worker.go" || timeout.Line != 25 ||
 		timeout.InFails != timeout.Fails || timeout.InPasses != 0 {
-		t.Errorf("lines = %+v; want worker.go:23, the timeout case, in every failing run and no passing one", ls)
+		t.Errorf("lines = %+v; want worker.go:25, the timeout case, in every failing run and no passing one", ls)
+	}
+	if l, ok := found["if rand.IntN(10) == 0 {"]; !ok || l.Line != 17 || l.InFails != l.Fails || l.InPasses != 0 {
+		t.Errorf("lines = %+v; want worker.go:17, the slow branch, in every failing run and no passing one", ls)
 	}
 	if l, ok := found["case <-done:"]; !ok || l.InFails != 0 || l.InPasses != l.Passes {
 		t.Errorf("lines = %+v; want the done case, in every passing run and no failing one", ls)
