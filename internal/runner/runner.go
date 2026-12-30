@@ -39,6 +39,11 @@ type Condition struct {
 	// port, file, directory or database name, which collide when CI runs
 	// several jobs on one machine.
 	Copies int
+	// TZ, when set, runs the test with the TZ environment variable set to it,
+	// such as a zone whose date differs from UTC's (see ZoneAwayFromUTC), to
+	// bring out tests that assume the machine's zone or that the local date
+	// is the UTC date. They pass or fail by the hour of day.
+	TZ string
 }
 
 func (c Condition) String() string {
@@ -60,6 +65,9 @@ func (c Condition) String() string {
 	}
 	if c.Copies > 1 {
 		s += fmt.Sprintf(",copies=%d", c.Copies)
+	}
+	if c.TZ != "" {
+		s += ",TZ=" + c.TZ
 	}
 	return s
 }
@@ -284,12 +292,14 @@ func Run(ctx context.Context, opts Options) ([]Result, error) {
 		stopStress = Stress(runtime.NumCPU())
 	}
 	var wg sync.WaitGroup
+	env := opts.Condition.env()
+	if opts.Leaks != nil && leakSkip == "" && len(opts.Tests) > 1 {
+		// Show each leaked goroutine's creators, to tell which test started it.
+		env = godebugWith(env, fmt.Sprintf("tracebackancestors=%d", leakAncestors))
+	}
 	for i := range copies {
 		cmd := newCmd()
-		if opts.Leaks != nil && leakSkip == "" && len(opts.Tests) > 1 {
-			// Show each leaked goroutine's creators, to tell which test started it.
-			cmd.Env = godebugWith(os.Environ(), fmt.Sprintf("tracebackancestors=%d", leakAncestors))
-		}
+		cmd.Env = env
 		cmd.Stdout, cmd.Stderr = &outs[i], &errs[i]
 		wg.Add(1)
 		go func() {
@@ -424,6 +434,14 @@ func keepLine(s string) bool {
 // tries. A condition that rewrites the test's code, or runs copies of it,
 // cannot be replayed by go test alone, so for it the command is a flakegate one.
 func repro(name string, opts Options, pkg, seed string) string {
+	cmd := reproCmd(name, opts, pkg, seed)
+	if opts.Condition.TZ != "" {
+		return "TZ=" + opts.Condition.TZ + " " + cmd
+	}
+	return cmd
+}
+
+func reproCmd(name string, opts Options, pkg, seed string) string {
 	if opts.Condition.rewrites() || opts.Condition.Copies > 1 {
 		parts := []string{"flakegate", "-pkg", pkg, "-test", "'" + name + "'", fmt.Sprintf("-count=%d", opts.Count)}
 		if opts.Condition.Stress {
@@ -455,6 +473,33 @@ func repro(name string, opts Options, pkg, seed string) string {
 	}
 	parts = append(parts, opts.Condition.args()...)
 	return strings.Join(append(parts, pkg), " ")
+}
+
+// env returns the environment for a run under c: this process's, with TZ set if c sets it.
+func (c Condition) env() []string {
+	env := os.Environ()
+	if c.TZ == "" {
+		return env
+	}
+	out := make([]string, 0, len(env)+1)
+	for _, e := range env {
+		if !strings.HasPrefix(e, "TZ=") {
+			out = append(out, e)
+		}
+	}
+	return append(out, "TZ="+c.TZ)
+}
+
+// ZoneAwayFromUTC returns a time zone whose date differs from UTC's at now:
+// Pacific/Kiritimati (UTC+14) from 10:00 UTC, when it is already tomorrow
+// there, and Pacific/Pago_Pago (UTC-11) before, when it is still yesterday.
+// A test that takes the local date for the UTC date, or the other way round,
+// fails in it whatever the hour.
+func ZoneAwayFromUTC(now time.Time) string {
+	if now.UTC().Hour() >= 10 {
+		return "Pacific/Kiritimati"
+	}
+	return "Pacific/Pago_Pago"
 }
 
 // stressSink keeps the compiler from optimizing the stress loops away.

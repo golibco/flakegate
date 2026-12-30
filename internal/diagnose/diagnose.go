@@ -48,7 +48,7 @@ func Explain(r runner.Result) (Diagnosis, bool) {
 	}
 	text := strings.Join(r.FirstFailure, "\n")
 	var cond []string // what the run conditions show
-	parallelOnly, serialOnly, worseUnderStress, worseWithShortWaits, worseShaken, worseSideBySide := compare(r.Tallies)
+	parallelOnly, serialOnly, worseUnderStress, worseWithShortWaits, worseShaken, worseSideBySide, worseInZone := compare(r.Tallies)
 	if parallelOnly != "" {
 		cond = append(cond, parallelOnly)
 	}
@@ -67,6 +67,9 @@ func Explain(r runner.Result) (Diagnosis, bool) {
 	if worseSideBySide != "" {
 		cond = append(cond, worseSideBySide)
 	}
+	if worseInZone != "" {
+		cond = append(cond, worseInZone)
+	}
 	leaked := ""
 	if r.Leaked > 0 {
 		leaked = fmt.Sprintf("it leaves goroutines running after it ends (%d after %d runs)", r.Leaked, r.LeakRuns)
@@ -79,6 +82,12 @@ func Explain(r runner.Result) (Diagnosis, bool) {
 			Cause:    "data race",
 			Advice:   "two goroutines use the same variable without synchronization; the race report shows both stacks",
 			Evidence: append([]string{"the race detector reported a race"}, cond...),
+		}, true
+	case worseInZone != "":
+		return Diagnosis{
+			Cause:    "time zone or date",
+			Advice:   "the test or its code assumes the machine's time zone, or that the local date is the UTC date, so it passes or fails by the hour of day and the CI machine's zone; use time.UTC or a fixed time.Location, and pass in the current time instead of calling time.Now",
+			Evidence: cond,
 		}, true
 	case worseSideBySide != "":
 		return Diagnosis{
@@ -145,15 +154,16 @@ func Explain(r runner.Result) (Diagnosis, bool) {
 // compare looks for failures concentrated in some conditions: only with many
 // CPUs, only with one CPU, more under CPU stress, more with the test's waits
 // cut short, more with the timing between goroutines shaken, or more with
-// copies of it running side by side.
-func compare(tallies []runner.Tally) (parallelOnly, serialOnly, worseUnderStress, worseWithShortWaits, worseShaken, worseSideBySide string) {
-	var one, many, calm, stressed, plain, short, shaken, copies runner.Tally
+// copies of it running side by side, or more in another time zone.
+func compare(tallies []runner.Tally) (parallelOnly, serialOnly, worseUnderStress, worseWithShortWaits, worseShaken, worseSideBySide, worseInZone string) {
+	var one, many, calm, stressed, plain, short, shaken, copies, zone runner.Tally
+	zoneName := ""
 	for _, t := range tallies {
 		if t.Race {
 			continue // race runs are slow and few; compare the others
 		}
-		// Runs with rewritten code or side by side copies are compared only
-		// with plain runs.
+		// Runs with rewritten code, side by side copies or another time zone
+		// are compared only with plain runs.
 		if t.Waits > 1 {
 			short.Passes += t.Passes
 			short.Fails += t.Fails
@@ -166,7 +176,12 @@ func compare(tallies []runner.Tally) (parallelOnly, serialOnly, worseUnderStress
 			copies.Passes += t.Passes
 			copies.Fails += t.Fails
 		}
-		if t.Waits > 1 || t.Shake || t.Copies > 1 {
+		if t.TZ != "" {
+			zone.Passes += t.Passes
+			zone.Fails += t.Fails
+			zoneName = t.TZ
+		}
+		if t.Waits > 1 || t.Shake || t.Copies > 1 || t.TZ != "" {
 			continue
 		}
 		plain.Passes += t.Passes
@@ -204,7 +219,10 @@ func compare(tallies []runner.Tally) (parallelOnly, serialOnly, worseUnderStress
 	if Worse(copies, plain) {
 		worseSideBySide = fmt.Sprintf("fails more with copies of it running side by side (%d/%d vs %d/%d)", copies.Fails, runs(copies), plain.Fails, runs(plain))
 	}
-	return parallelOnly, serialOnly, worseUnderStress, worseWithShortWaits, worseShaken, worseSideBySide
+	if Worse(zone, plain) {
+		worseInZone = fmt.Sprintf("fails more in time zone %s, where the date is not UTC's (%d/%d vs %d/%d)", zoneName, zone.Fails, runs(zone), plain.Fails, runs(plain))
+	}
+	return parallelOnly, serialOnly, worseUnderStress, worseWithShortWaits, worseShaken, worseSideBySide, worseInZone
 }
 
 func runs(t runner.Tally) int { return t.Passes + t.Fails }
